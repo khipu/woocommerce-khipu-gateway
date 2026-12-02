@@ -11,11 +11,11 @@
 7. Copia el Id de cobrador, vuelve a la página de administración de WooCommerce y pégalo en el campo “Id cobrador”.
 8. Repite el paso 7, pero esta vez copiando y pegando la “Llave secreta” y luego presiona “Guardar cambios”.
 9. En la misma sección, crea un nuevo API KEY y repite el paso anterior, copiando y pegando en el formulario de configuración del plugin.
-10. Una vez guardadas las credenciales, en “Medios de pago a mostrar” marca los medios que quieres ofrecer en tu checkout. Cada medio aparece como una opción. Con el interruptor “Modo de pago” eliges entre Embebido (izquierda, por defecto) y Redirección (derecha). El pago embebido solo se habilitará para la transferencia simplificada, y solo si tu cuenta tiene ese medio; los demás medios siempre van por redirección.
+10. Una vez guardadas las credenciales, en “Medios de pago a mostrar” marca los medios que quieres ofrecer en tu checkout. Cada medio aparece como una opción. Con el interruptor “Modo de pago” eliges entre Embebido (izquierda, por defecto) y Redirección (derecha). El modo Embebido abre Khipu dentro de tu tienda y aplica a la transferencia simplificada y al pago por QR (LigoPay en Perú, NAVE en Argentina); la transferencia normal siempre va por redirección. Si tu cuenta no tiene transferencia simplificada ni pago por QR, el interruptor queda deshabilitado en Redirección. En soles, LigoPay se ofrece hasta 500 soles y la transferencia normal solo sobre 500 soles. Si Khipu habilita un medio nuevo en tu cuenta, aparece en “Medios de pago a mostrar” marcado como «Nuevo» y no se muestra en el checkout hasta que lo marques y guardes.
 
 ## Medios de pago
 
-Cada medio que tenga tu cuenta Khipu aparece como una fila propia en el checkout, con el nombre `{Título} - {Medio}`. Las filas se ordenan solas: transferencia simplificada primero y transferencia normal al final.
+Cada medio que tenga tu cuenta Khipu aparece en el checkout como un medio de pago propio, con el nombre `{Título} - {Medio}`. Los medios de pago se ordenan solos: transferencia simplificada primero y transferencia normal al final.
 
 | País | Moneda | Medios |
 |---|---|---|
@@ -23,7 +23,19 @@ Cada medio que tenga tu cuenta Khipu aparece como una fila propia en el checkout
 | Perú | PEN | Transferencia normal, LigoPay |
 | Argentina | ARS | Transferencia simplificada, Pago por QR (NAVE), Transferencia normal |
 
-El plugin no aplica reglas por moneda ni por país: lo que decide es tu cuenta. En PEN y ARS configura 2 decimales en WooCommerce; el panel avisa si están en 0.
+Salvo el corte de 500 soles entre LigoPay y la transferencia normal, el plugin no aplica reglas por moneda ni por país: lo que decide es tu cuenta. En PEN y ARS configura 2 decimales en WooCommerce; el panel avisa si están en 0.
+
+## Pago y avisos de Khipu
+
+- La página de pago de un pedido de un cliente registrado solo se muestra con la sesión de ese cliente, y solo con esa sesión se puede cancelar el pago desde la ventana de Khipu. Es la misma regla de la página «Pagar pedido» de WooCommerce. Sin sesión se le pide iniciarla; con la sesión de otro cliente se muestra un aviso sin datos del pedido. Los pedidos de invitado se pagan con el enlace del pedido, como siempre.
+- Si Khipu avisa el pago de un cobro distinto del último que se creó para el pedido (por ejemplo, uno anterior que el comprador pagó igual), el plugin consulta ese cobro a Khipu. Solo marca el pedido como pagado si el cobro es de tu cuenta, está pagado y corresponde a ese pedido, monto y moneda, y deja una nota en el pedido. En cualquier otro caso el pedido no cambia y queda registrado en el log de WooCommerce (fuente `khipu`). Si el pedido se pagó así, el último cobro creado se consulta a Khipu y, si sigue pendiente, se elimina; si ya está pagado o no se puede consultar, no se toca y queda una nota.
+- Cuando un pedido de Khipu se cancela (por vencimiento de la retención de stock o a mano), su cobro se elimina en Khipu si sigue pendiente, para que no se pueda pagar. Si ya está pagado, en verificación o no se puede consultar, no se toca y queda una nota en el pedido. La cancelación nunca se bloquea por esto.
+- Si Khipu confirma un pago cuando el pedido ya está cancelado (por ejemplo, porque venció la retención de stock), el pedido no se reactiva: sigue cancelado, el pago no se registra, el stock no se toca y el comprador no recibe correos. Queda una nota con el código del cobro y el monto, y se envía un correo al administrador de la tienda (al destinatario del correo «Nuevo pedido» o, si no hay, al correo del administrador de WordPress) con el número de pedido, el cobro, el monto y la nota, para que decidas si entregas lo pagado con un pedido nuevo o devuelves el dinero. Si el correo no se puede enviar, queda en el log (fuente `khipu`).
+- Si un pedido ya pagado recibe el aviso de otro cobro pagado (por ejemplo, el comprador pagó dos veces), el pedido no cambia y queda una nota con los dos cobros y el monto, una vez por cobro, para que revises si corresponde devolver uno de los pagos. Un cobro distinto del último creado se confirma antes con Khipu.
+
+## Actualizar desde versiones anteriores a 4.3.0
+
+Esas versiones guardaban una configuración por pasarela, con la llave y la API key; las versiones 3.0 y 3.1, y las anteriores a 3.0, guardaban el Id de cobrador y la llave en otras opciones. El plugin ya no las usa: se elimina sola en cuanto el panel de Khipu tiene Id de cobrador, llave y API key (al guardar el panel o al entrar al administrador).
 
 ## Disclaimer
 

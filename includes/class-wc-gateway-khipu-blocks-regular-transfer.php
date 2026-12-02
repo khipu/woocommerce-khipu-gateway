@@ -11,10 +11,11 @@ class WC_Gateway_khipu_blocks_regular_transfer extends \Automattic\WooCommerce\B
     }
 
     public function is_active() {
-        // Activa solo si la pasarela clásica quedó disponible (medio marcado,
-        // presente en la cuenta y moneda soportada).
+        // Activa si la pasarela clásica está encendida y la cuenta tiene el medio. El rango
+        // de montos (en PEN, solo sobre el corte) no se mira acá: si la página cargara bajo
+        // el corte, la fila no volvería al subir el total. Lo aplica canMakePayment.
         $gateways = function_exists( 'WC' ) && WC()->payment_gateways() ? WC()->payment_gateways()->payment_gateways() : [];
-        return isset( $gateways[ WC_Gateway_khipu_regular_transfer::ID ] ) && $gateways[ WC_Gateway_khipu_regular_transfer::ID ]->is_available();
+        return isset( $gateways[ WC_Gateway_khipu_regular_transfer::ID ] ) && $gateways[ WC_Gateway_khipu_regular_transfer::ID ]->is_offered();
     }
 
     public function get_payment_method_script_handles() {
@@ -23,7 +24,8 @@ class WC_Gateway_khipu_blocks_regular_transfer extends \Automattic\WooCommerce\B
             'khipu-blocks-regular',
             plugins_url( '../assets/js/khipu-blocks-regular.js', __FILE__ ),
             [ 'wc-blocks-registry', 'wc-settings', 'wp-element' ],
-            WC_Gateway_khipu_abstract::PLUGIN_VERSION,
+            // Versión = fecha del archivo, como LigoPay: un cambio del JS no espera a otra versión del plugin.
+            file_exists( dirname( __DIR__ ) . '/assets/js/khipu-blocks-regular.js' ) ? (string) filemtime( dirname( __DIR__ ) . '/assets/js/khipu-blocks-regular.js' ) : WC_Gateway_khipu_abstract::PLUGIN_VERSION,
             true
         );
         return [ 'khipu-blocks-regular' ];
@@ -39,6 +41,8 @@ class WC_Gateway_khipu_blocks_regular_transfer extends \Automattic\WooCommerce\B
             'description' => $this->get_setting( 'description', 'Paga con tu banco' ),
             'icon'        => WC_Gateway_khipu_abstract::blocks_icon( WC_Gateway_khipu_regular_transfer::ID ),
             'supports'    => [ 'products' ],
+            // Rango de montos (PEN): el JS oculta la fila fuera de él.
+            'amount_range' => WC_Khipu_Methods::blocks_range( WC_Gateway_khipu_regular_transfer::METHOD_ID ),
         ];
     }
 }

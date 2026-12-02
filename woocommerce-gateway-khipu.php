@@ -10,7 +10,7 @@ define('WC_KHIPU_PLUGIN_FILE', __FILE__);
  * Plugin Name: Khipu for WooCommerce
  * Plugin URI:  https://docs.khipu.com/payment-solutions/instant-payments/khipu-ecommerce#woocommerce
  * Description: Acepte pagos con transferencia procesadas por khipu
- * Version:     4.3.1
+ * Version:     4.3.2
  * Requires PHP: 7.4
  * WC requires at least: 8.5
  * WC tested up to: 11.2
@@ -141,10 +141,19 @@ function woocommerce_gateway_khipu_init()
 
     WC_Khipu_Refund_Admin::init();
 
-    // Pago embebido: cancelación (solo ERROR o abandono del SDK) y aviso en el carrito.
+    // Pago embebido (simplificada, LigoPay, NAVE): cancelación (solo ERROR o abandono del SDK) y aviso en el carrito.
     add_action('wp_ajax_' . WC_Gateway_khipu_abstract::AJAX_CANCEL_ACTION, array('WC_Gateway_khipu_abstract', 'ajax_cancel'));
     add_action('wp_ajax_nopriv_' . WC_Gateway_khipu_abstract::AJAX_CANCEL_ACTION, array('WC_Gateway_khipu_abstract', 'ajax_cancel'));
     add_action('wp_loaded', array('WC_Gateway_khipu_abstract', 'maybe_show_cancel_notice'));
+    add_filter('wc_get_template', array('WC_Gateway_khipu_abstract', 'filter_receipt_template'), 10, 3);
+    // Un pedido de Khipu que se cancela (retención de stock o a mano) no deja su cobro pagable.
+    // Se encola en segundo plano (prioridad 20: después de que WooCommerce libere el stock).
+    add_action('woocommerce_order_status_cancelled', array('WC_Gateway_khipu_abstract', 'on_order_cancelled'), 20, 2);
+    add_action(WC_Gateway_khipu_abstract::CANCELLED_PAYMENT_ACTION, array('WC_Gateway_khipu_abstract', 'delete_cancelled_payment'));
+    // El cobro sin usar tras pagar con uno anterior se borra en segundo plano (ver check_ipn_response).
+    add_action(WC_Gateway_khipu_abstract::STALE_PAYMENT_ACTION, array('WC_Gateway_khipu_abstract', 'run_stale_discard'), 10, 3);
+    // Configuración por pasarela de versiones anteriores (llave y API key en texto plano): se borra una vez.
+    add_action('admin_init', array('WC_Gateway_khipu_abstract', 'maybe_delete_legacy_settings'));
 
     function woocommerce_gateway_khipu_add_gateways($methods)
     {

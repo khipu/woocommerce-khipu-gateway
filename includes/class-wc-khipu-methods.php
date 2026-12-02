@@ -17,6 +17,153 @@ class WC_Khipu_Methods
     );
 
     /**
+     * Medios que en modo Embebido se pagan dentro de Khipu Web (kws.js): la transferencia
+     * simplificada y el QR (LigoPay en Perú, NAVE en Argentina). La transferencia normal
+     * no está en Khipu Web (confirmado por Khipu): siempre va por redirección.
+     */
+    const KHIPU_WEB_METHODS = array('SIMPLIFIED_TRANSFER', 'LIGOPAY', 'NAVE');
+
+    /**
+     * Medios cuyo cobro se crea SIN `mandatory_payment_method`: la transferencia normal.
+     * Hasta la 4.3.1 ningún cobro lo mandaba, y con REGULAR_TRANSFER obligatorio un cobro
+     * de hasta 500 PEN (cuenta de Perú) queda en «No hay medios de pago disponibles». La
+     * fila igual redirige a su propia dirección (transfer_url). Para volver a mandarlo en
+     * esa fila basta con dejar array() acá.
+     */
+    const NO_MANDATORY_METHOD = array('REGULAR_TRANSFER');
+
+    /**
+     * Valor de `mandatory_payment_method` para el cobro de una fila, o null si el cobro
+     * de ese medio se crea sin el parámetro (ver NO_MANDATORY_METHOD).
+     *
+     * @param mixed $method_id
+     * @return string|null
+     */
+    public static function mandatory_method($method_id)
+    {
+        if (!is_string($method_id) || '' === $method_id || in_array($method_id, self::NO_MANDATORY_METHOD, true)) {
+            return null;
+        }
+        return $method_id;
+    }
+
+    /**
+     * Corte por monto en soles entre LigoPay y la transferencia normal. Khipu deja un solo
+     * medio según el monto: hasta el corte, LigoPay (el tope de Ligo para sus QR, fijo y no
+     * modificable); sobre el corte, la transferencia normal. Por eso cada fila se ofrece
+     * solo de su lado del corte, tenga o no la cuenta el otro medio.
+     *
+     * Borde confirmado por Khipu: LigoPay hasta 500,00 inclusive (monto <= 500) y
+     * transferencia normal sobre 500,00 (monto > 500).
+     */
+    const PEN_SPLIT = 500;
+    const PEN_SPLIT_EXACT_IS_LIGOPAY = true; // true: 500,00 va por LigoPay; false: por transferencia normal
+
+    /** Tope de LigoPay en soles (el mismo corte). Se mantiene el nombre por compatibilidad. */
+    const LIGOPAY_MAX_PEN = self::PEN_SPLIT;
+
+    /**
+     * Si el medio se paga dentro de Khipu Web en modo Embebido.
+     *
+     * @param mixed $method_id
+     * @return bool
+     */
+    public static function opens_in_khipu_web($method_id)
+    {
+        return is_string($method_id) && in_array($method_id, self::KHIPU_WEB_METHODS, true);
+    }
+
+    /**
+     * Rango de montos en que se ofrece el medio en esa moneda, o null si no tiene límites.
+     * Hoy solo en PEN: LigoPay hasta el corte y la transferencia normal desde el corte (ver
+     * PEN_SPLIT). En CLP y ARS ningún medio tiene rango.
+     *
+     * @param mixed $method_id
+     * @param mixed $currency
+     * @return array{min:int|null,min_inclusive:bool,max:int|null,max_inclusive:bool}|null
+     */
+    public static function method_range($method_id, $currency)
+    {
+        if ('PEN' !== $currency) {
+            return null;
+        }
+        if ('LIGOPAY' === $method_id) {
+            return array('min' => null, 'min_inclusive' => true, 'max' => self::PEN_SPLIT, 'max_inclusive' => self::PEN_SPLIT_EXACT_IS_LIGOPAY);
+        }
+        if ('REGULAR_TRANSFER' === $method_id) {
+            return array('min' => self::PEN_SPLIT, 'min_inclusive' => !self::PEN_SPLIT_EXACT_IS_LIGOPAY, 'max' => null, 'max_inclusive' => true);
+        }
+        return null;
+    }
+
+    /**
+     * Si el total queda fuera del rango del medio. Se compara en céntimos para que 500,00
+     * no caiga del otro lado por redondeo. Un total que no es un número no queda fuera de
+     * nada: ante la duda la fila se muestra.
+     *
+     * @param mixed $method_id
+     * @param mixed $currency
+     * @param mixed $total
+     * @return bool
+     */
+    public static function out_of_range($method_id, $currency, $total)
+    {
+        $range = self::method_range($method_id, $currency);
+        if (null === $range || !is_numeric($total)) {
+            return false;
+        }
+        $cents = (int) round(((float) $total) * 100);
+        if (null !== $range['min']) {
+            $min = (int) $range['min'] * 100;
+            if ($range['min_inclusive'] ? $cents < $min : $cents <= $min) {
+                return true;
+            }
+        }
+        if (null !== $range['max']) {
+            $max = (int) $range['max'] * 100;
+            if ($range['max_inclusive'] ? $cents > $max : $cents >= $max) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
+     * Mensaje para quien llega a pagar con un total fuera del rango del medio, o '' si
+     * el medio no tiene rango en esa moneda.
+     *
+     * @param mixed $method_id
+     * @param mixed $currency
+     * @return string
+     */
+    public static function range_message($method_id, $currency)
+    {
+        $range = self::method_range($method_id, $currency);
+        if (null === $range) {
+            return '';
+        }
+        $label = self::label($method_id);
+        if (null !== $range['max']) {
+            $when = ($range['max_inclusive'] ? 'de hasta ' : 'de menos de ') . $range['max'];
+        } else {
+            $when = ($range['min_inclusive'] ? 'desde ' : 'de más de ') . $range['min'];
+        }
+        return sprintf('%1$s solo permite pagos %2$s %3$s. Elige otro medio de pago.', $label, $when, $currency);
+    }
+
+    /**
+     * El rango para el checkout de Blocks (lo usa canMakePayment en el navegador), o null.
+     *
+     * @param mixed $method_id
+     * @return array|null
+     */
+    public static function blocks_range($method_id)
+    {
+        $range = self::method_range($method_id, 'PEN');
+        return null === $range ? null : array_merge(array('currency' => 'PEN'), $range);
+    }
+
+    /**
      * Nombre legible del medio. Un medio que el plugin no conoce se muestra
      * con su id legible, para no esconderlo si Khipu suma uno nuevo.
      */
@@ -58,7 +205,78 @@ class WC_Khipu_Methods
     }
 
     /**
-     * Medios que la cuenta puede tener habilitados pero que no sirven para pagar
+     * Medios revisados: los que el comercio ya vio en la configuración del plugin. Un medio
+     * que la cuenta de Khipu informa y que no está revisado no se ofrece en el checkout
+     * hasta que el comercio lo habilite en el panel.
+     *
+     * El registro es array('receiver' => id de cobrador, 'ids' => string[]). Vale solo para
+     * ese cobrador: con otras credenciales es como no tener registro.
+     *
+     * @param mixed $record
+     * @param mixed $receiver_id
+     * @return bool si hay registro válido para este cobrador
+     */
+    public static function has_review_record($record, $receiver_id)
+    {
+        return is_array($record) && isset($record['receiver'], $record['ids']) && is_array($record['ids'])
+            && '' !== (string) $receiver_id && (string) $record['receiver'] === (string) $receiver_id;
+    }
+
+    /**
+     * Si el medio está revisado. Sin registro para este cobrador todavía no se sabe y no se
+     * oculta nada: el registro se crea en la primera lectura buena de la cuenta (ver
+     * review_snapshot()), que es la misma lectura que decide qué medios hay.
+     *
+     * @param string $method_id
+     * @param mixed  $record
+     * @param mixed  $receiver_id
+     * @return bool
+     */
+    public static function is_reviewed($method_id, $record, $receiver_id)
+    {
+        if (!self::has_review_record($record, $receiver_id)) {
+            return true;
+        }
+        return in_array($method_id, $record['ids'], true);
+    }
+
+    /**
+     * Registro inicial: todos los medios que la cuenta tiene en este momento cuentan como
+     * revisados. Se usa una sola vez por cobrador: al actualizar desde 4.3.1 (lo que la
+     * tienda ya ofrecía sigue ofreciéndose) y al guardar las credenciales por primera vez
+     * (el comercio ve la lista en el panel apenas guarda).
+     *
+     * @param mixed    $receiver_id
+     * @param string[] $account_ids
+     * @return array
+     */
+    public static function review_snapshot($receiver_id, array $account_ids)
+    {
+        return array('receiver' => (string) $receiver_id, 'ids' => array_values(array_unique(array_map('strval', $account_ids))));
+    }
+
+    /**
+     * Suma al registro los medios que el comercio vio en el panel. Nunca quita: un medio
+     * que desaparece de la cuenta y vuelve sigue revisado.
+     *
+     * @param mixed    $record
+     * @param mixed    $receiver_id
+     * @param string[] $seen_ids
+     * @return array
+     */
+    public static function add_reviewed($record, $receiver_id, array $seen_ids)
+    {
+        $ids = self::has_review_record($record, $receiver_id) ? $record['ids'] : array();
+        foreach ($seen_ids as $id) {
+            if (is_string($id) && '' !== $id && !in_array($id, $ids, true)) {
+                $ids[] = $id;
+            }
+        }
+        return array('receiver' => (string) $receiver_id, 'ids' => array_values($ids));
+    }
+
+    /**
+     * Medios que la cuenta de cobro puede tener habilitados pero que no sirven para pagar
      * una compra: nunca se muestran. Sumar uno acá es todo lo que hace falta.
      */
     private static $excluded = array('DIRECT_DEBIT');

@@ -11,10 +11,11 @@ class WC_Gateway_khipu_blocks_ligopay extends \Automattic\WooCommerce\Blocks\Pay
     }
 
     public function is_active() {
-        // Activa solo si la pasarela clásica quedó disponible (medio marcado,
-        // presente en la cuenta y moneda soportada).
+        // Activa si la pasarela clásica está encendida y la cuenta tiene el medio. El rango
+        // de montos no se mira acá: si la página cargara fuera del rango, la fila no volvería
+        // al cambiar el total. Lo aplica canMakePayment en el navegador.
         $gateways = function_exists( 'WC' ) && WC()->payment_gateways() ? WC()->payment_gateways()->payment_gateways() : [];
-        return isset( $gateways[ WC_Gateway_khipu_ligopay::ID ] ) && $gateways[ WC_Gateway_khipu_ligopay::ID ]->is_available();
+        return isset( $gateways[ WC_Gateway_khipu_ligopay::ID ] ) && $gateways[ WC_Gateway_khipu_ligopay::ID ]->is_offered();
     }
 
     public function get_payment_method_script_handles() {
@@ -39,6 +40,8 @@ class WC_Gateway_khipu_blocks_ligopay extends \Automattic\WooCommerce\Blocks\Pay
             'description' => $this->get_setting( 'description', 'Paga con tu banco' ),
             'icon'        => WC_Gateway_khipu_abstract::blocks_icon( WC_Gateway_khipu_ligopay::ID ),
             'supports'    => [ 'products' ],
+            // Rango de montos (PEN): el JS oculta la fila fuera de él.
+            'amount_range' => WC_Khipu_Methods::blocks_range( WC_Gateway_khipu_ligopay::METHOD_ID ),
         ];
     }
 }
