@@ -1,11 +1,17 @@
 /**
  * Khipu embebido (KWS) en la pagina de pago del pedido (receipt_page).
  * Sirve para checkout clasico y Blocks: ambos llegan aqui via process_payment().
+ * Vale igual para transferencia simplificada, LigoPay y NAVE: el cobro ya viene
+ * creado con su medio, asi que Khipu Web abre directo los bancos o el QR. La
+ * transferencia normal no llega aqui: siempre redirige.
  *
  * OK / WARNING / CONTINUE -> pagina de pedido recibido (el webhook firmado decide el estado).
  * ERROR / abandono        -> muestra el motivo, cancela el cobro en Khipu en segundo plano (AJAX) y
  *                            ofrece volver al carrito; no navega sola para dar tiempo de leer el error.
- * KWS no carga            -> redireccion de respaldo al sitio de Khipu (comportamiento original).
+ * KWS no carga            -> redireccion de respaldo al sitio de Khipu (direccion del medio).
+ *
+ * Khipu Web puede llamar al callback mas de una vez por la misma operacion (se vio dos
+ * veces con FORM_TIMEOUT): cada desenlace se atiende una sola vez (ver onResult).
  */
 (function () {
     'use strict';
@@ -14,6 +20,7 @@
     if (!root) { return; }
     var d = root.dataset;
     var started = false;
+    var outcome = null; // null | 'error' | 'done'
 
     function go(url) { if (url) { window.location.href = url; } }
     function fallback() { go(d.fallbackUrl); }
@@ -87,16 +94,29 @@
         root.style.zIndex = '2147483000';
     }
 
+    // Un aviso repetido no vuelve a cancelar ni a navegar. Un resultado que no es
+    // ERROR (pago aprobado o en verificacion) manda aunque antes haya llegado un
+    // ERROR: se va a la pagina del pedido y el servidor decide.
+    function onResult(res) {
+        var r = res && res.result;
+        if (r === 'ERROR') {
+            if (outcome !== null) { return; }
+            outcome = 'error';
+            cancel(res);
+            return;
+        }
+        if (outcome === 'done') { return; }
+        outcome = 'done';
+        go(d.returnUrl);
+    }
+
     function start() {
         if (started) { return; }
         started = true;
         try {
             lift();
             var khipu = new Khipu();
-            khipu.startOperation(d.paymentId, function (res) {
-                var r = res && res.result;
-                if (r === 'ERROR') { cancel(res); } else { go(d.returnUrl); }
-            }, {
+            khipu.startOperation(d.paymentId, onResult, {
                 mountElement: root,
                 modal: true,
                 modalOptions: { maxWidth: 450, maxHeight: 860 },
