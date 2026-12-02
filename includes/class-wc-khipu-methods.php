@@ -48,15 +48,13 @@ class WC_Khipu_Methods
     }
 
     /**
-     * Corte por monto en soles entre LigoPay y la transferencia normal. Con una cuenta que
-     * tiene los dos, Khipu deja un solo medio según el monto: hasta el corte, LigoPay (el
-     * tope de Ligo para sus QR, fijo y no modificable); sobre el corte, la transferencia
-     * normal. Por eso cada fila se ofrece solo de su lado del corte.
+     * Corte por monto en soles entre LigoPay y la transferencia normal. Khipu deja un solo
+     * medio según el monto: hasta el corte, LigoPay (el tope de Ligo para sus QR, fijo y no
+     * modificable); sobre el corte, la transferencia normal. Por eso cada fila se ofrece
+     * solo de su lado del corte, tenga o no la cuenta el otro medio.
      *
-     * EL BORDE ESTÁ PENDIENTE DE CONFIRMAR CON KHIPU. Hoy: LigoPay hasta 500,00 inclusive y
-     * transferencia normal desde 500,01. La otra posibilidad es LigoPay hasta 499,99 y
-     * transferencia normal desde 500,00. Cambiar el borde es tocar solo estas dos líneas:
-     * el valor del corte y a qué lado queda el monto exacto.
+     * Borde confirmado por Khipu: LigoPay hasta 500,00 inclusive (monto <= 500) y
+     * transferencia normal sobre 500,00 (monto > 500).
      */
     const PEN_SPLIT = 500;
     const PEN_SPLIT_EXACT_IS_LIGOPAY = true; // true: 500,00 va por LigoPay; false: por transferencia normal

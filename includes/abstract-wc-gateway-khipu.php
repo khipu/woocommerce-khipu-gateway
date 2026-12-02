@@ -10,7 +10,22 @@ abstract class WC_Gateway_khipu_abstract extends WC_Payment_Gateway
     /** Opción de WordPress compartida por todas las pasarelas Khipu (un solo panel). */
     const SETTINGS_OPTION = 'woocommerce_khipu_settings';
     /** Configuración por pasarela de las versiones anteriores a 4.3.0 (ver delete_legacy_settings()). */
-    const LEGACY_SETTINGS_OPTIONS = array('woocommerce_khipusimplifiedtransfer_settings', 'woocommerce_khipuregulartransfer_settings');
+    /**
+     * Opciones de versiones anteriores con credenciales en texto plano que el plugin ya no lee:
+     * por pasarela en 4.1–4.2; las globales de 3.0–3.1; y las de las pasarelas que existieron
+     * antes de 3.0 (khipubacs, khipumanual, khipupayme, khipuwebpay). La de la pasarela `khipu`
+     * de antes de 3.2 es la misma opción que se usa hoy (`woocommerce_khipu_settings`).
+     */
+    const LEGACY_SETTINGS_OPTIONS = array(
+        'woocommerce_khipusimplifiedtransfer_settings',
+        'woocommerce_khipuregulartransfer_settings',
+        'woocommerce_gateway_khipu_receiver_id',
+        'woocommerce_gateway_khipu_secret',
+        'woocommerce_khipubacs_settings',
+        'woocommerce_khipumanual_settings',
+        'woocommerce_khipupayme_settings',
+        'woocommerce_khipuwebpay_settings',
+    );
     const LEGACY_CLEANED_OPTION = 'woocommerce_khipu_legacy_cleaned';
 
     /** Tope del cuerpo de una notificación: las de Khipu pesan menos de 2 KB. */
@@ -104,6 +119,13 @@ abstract class WC_Gateway_khipu_abstract extends WC_Payment_Gateway
      */
     protected function out_of_amount_range()
     {
+        // Misma fuente que process_payment(): en «Pagar pedido» manda el pedido (su moneda y su
+        // total); en el checkout, el carrito con la moneda de la tienda.
+        $order_id = function_exists('get_query_var') ? absint(get_query_var('order-pay')) : 0;
+        $order = $order_id ? wc_get_order($order_id) : false;
+        if ($order instanceof WC_Order) {
+            return WC_Khipu_Methods::out_of_range(static::METHOD_ID, $order->get_currency(), $order->get_total());
+        }
         $currency = get_woocommerce_currency();
         if (null === WC_Khipu_Methods::method_range(static::METHOD_ID, $currency) || !WC()->cart) {
             return false;
@@ -596,17 +618,12 @@ abstract class WC_Gateway_khipu_abstract extends WC_Payment_Gateway
         $currency = isset($paymentResponse->currency) && is_string($paymentResponse->currency) ? $paymentResponse->currency : '';
         list($code, $message, $stale_id) = $this->apply_notification($order, $payment_id, $other_check, $currency);
         $this->release_order_lock($lock_name);
-        http_response_code($code);
-        // El último cobro creado quedó sin usar (se pagó con uno anterior): se borra fuera del
-        // candado y, si el servidor lo permite, después de responderle a Khipu.
+        // El último cobro creado quedó sin usar (se pagó con uno anterior): se borra en segundo
+        // plano, para no hacer esperar a Khipu (sin Action Scheduler, en el momento).
         if ('' !== $stale_id) {
-            echo $message; // phpcs:ignore WordPress.Security.EscapeOutput.OutputNotEscaped -- texto fijo.
-            if (function_exists('fastcgi_finish_request')) {
-                fastcgi_finish_request();
-            }
-            $this->discard_stale_payment($order, $stale_id, $payment_id);
-            exit;
+            self::schedule_stale_discard($order->get_id(), $stale_id, $payment_id);
         }
+        http_response_code($code);
         exit($message);
     }
 
@@ -627,7 +644,7 @@ abstract class WC_Gateway_khipu_abstract extends WC_Payment_Gateway
             return array(200, 'Notification already processed', '');
         }
         if ($order->has_status(array('completed', 'processing'))) {
-            return array(200, 'Notification already processed', '');
+            return $this->note_paid_twice($order, $payment_id, $other_check);
         }
         // Un pedido cancelado no se completa con un pago tardío (ver más abajo): solo pending,
         // on-hold y failed se marcan pagados.
@@ -662,7 +679,7 @@ abstract class WC_Gateway_khipu_abstract extends WC_Payment_Gateway
             }
         }
         // Pedido cancelado con un pago confirmado: no se registra el pago, no cambia de estado,
-        // no se toca el stock ni salen correos. El comercio decide (pedido nuevo o devolución).
+        // no se toca el stock ni salen correos al comprador (solo uno al comercio). El comercio decide.
         // Se responde 200 para que Khipu no reintente; un aviso repetido no suma otra nota.
         if ($order->has_status('cancelled')) {
             $noted = $order->get_meta(self::META_PAID_WHILE_CANCELLED);
@@ -674,13 +691,17 @@ abstract class WC_Gateway_khipu_abstract extends WC_Payment_Gateway
             $order->update_meta_data(self::META_PAID_WHILE_CANCELLED, $noted);
             $order->save();
             $decimals = absint(get_option('woocommerce_price_num_decimals', 2));
-            $order->add_order_note(sprintf(
+            $amount = number_format(self::expected_amount($order), $decimals, '.', '');
+            $currency = '' !== $currency ? strtoupper(sanitize_text_field($currency)) : $order->get_currency();
+            $note = sprintf(
                 /* translators: 1: código del cobro de Khipu, 2: monto, 3: moneda */
                 __('Khipu informó que el cobro %1$s se pagó (%2$s %3$s), pero este pedido ya estaba cancelado. No se registró el pago, no cambió de estado y el stock no se tocó. Revisa el caso: entrega lo pagado con un pedido nuevo o devuelve el dinero al comprador.', 'woocommerce-khipu-gateway'),
                 $payment_id,
-                number_format(self::expected_amount($order), $decimals, '.', ''),
-                '' !== $currency ? strtoupper(sanitize_text_field($currency)) : $order->get_currency()
-            ));
+                $amount,
+                $currency
+            );
+            $order->add_order_note($note);
+            self::mail_paid_while_cancelled($order, $payment_id, $amount, $currency, $note);
             if (function_exists('wc_get_logger')) {
                 wc_get_logger()->warning(sprintf('Khipu webhook: order %d is cancelled; payment %s was paid and was not applied', $order->get_id(), $payment_id), array('source' => 'khipu'));
             }
@@ -741,6 +762,47 @@ abstract class WC_Gateway_khipu_abstract extends WC_Payment_Gateway
         }
         $deleted = $this->delete_payment($payment_id);
         return $deleted >= 200 && $deleted < 300 ? array('deleted', '') : array('delete_failed', (string) $deleted);
+    }
+
+    const STALE_PAYMENT_ACTION = 'khipu_discard_stale_payment';
+
+    /** Encola discard_stale_payment() (Action Scheduler) o, si no hay, la corre en el momento. */
+    public static function schedule_stale_discard($order_id, $stale_id, $paid_with)
+    {
+        $args = array((int) $order_id, (string) $stale_id, (string) $paid_with);
+        try {
+            if (function_exists('as_enqueue_async_action')) {
+                if (!function_exists('as_has_scheduled_action') || !as_has_scheduled_action(self::STALE_PAYMENT_ACTION, $args, 'khipu')) {
+                    as_enqueue_async_action(self::STALE_PAYMENT_ACTION, $args, 'khipu');
+                }
+                return;
+            }
+            self::run_stale_discard($order_id, $stale_id, $paid_with);
+        } catch (\Throwable $e) {
+            if (function_exists('wc_get_logger')) {
+                wc_get_logger()->error(sprintf('Khipu: error al programar el borrado del cobro sin usar %s del pedido %d: %s', $stale_id, (int) $order_id, $e->getMessage()), array('source' => 'khipu'));
+            }
+        }
+    }
+
+    /** Acción en segundo plano (STALE_PAYMENT_ACTION). */
+    public static function run_stale_discard($order_id, $stale_id, $paid_with)
+    {
+        try {
+            $order = wc_get_order($order_id);
+            if (!($order instanceof WC_Order)) {
+                return;
+            }
+            $gateways = WC()->payment_gateways()->payment_gateways();
+            $gateway  = isset($gateways[$order->get_payment_method()]) ? $gateways[$order->get_payment_method()] : null;
+            if ($gateway instanceof WC_Gateway_khipu_abstract) {
+                $gateway->discard_stale_payment($order, (string) $stale_id, (string) $paid_with);
+            }
+        } catch (\Throwable $e) {
+            if (function_exists('wc_get_logger')) {
+                wc_get_logger()->error(sprintf('Khipu: error al borrar el cobro sin usar %s del pedido %d: %s', $stale_id, (int) $order_id, $e->getMessage()), array('source' => 'khipu'));
+            }
+        }
     }
 
     /**
@@ -894,6 +956,105 @@ abstract class WC_Gateway_khipu_abstract extends WC_Payment_Gateway
         if (self::delete_legacy_settings()) {
             update_option(self::LEGACY_CLEANED_OPTION, 'yes');
         }
+    }
+
+    /**
+     * Aviso por correo al comercio de un pago que llegó con el pedido ya cancelado (una vez por
+     * cobro: lo llama apply_notification() después de guardar la marca anti-duplicado). Va al
+     * destinatario del correo «Nuevo pedido» de WooCommerce o, si no hay, al administrador.
+     * Sin datos del comprador. Un fallo no cambia nada más: queda en el log.
+     */
+    private static function mail_paid_while_cancelled($order, $payment_id, $amount, $currency, $note)
+    {
+        try {
+            $to = '';
+            $new_order = get_option('woocommerce_new_order_settings', array());
+            if (is_array($new_order) && !empty($new_order['recipient'])) {
+                $to = (string) $new_order['recipient'];
+            }
+            if ('' === $to) {
+                $to = (string) get_option('admin_email');
+            }
+            if ('' === $to || !function_exists('wc_mail')) {
+                return;
+            }
+            /* translators: %s: número del pedido */
+            $subject = sprintf(__('Khipu: el pedido #%s estaba cancelado y recibió un pago', 'woocommerce-khipu-gateway'), $order->get_order_number());
+            $body = implode("\n", array(
+                /* translators: %s: número del pedido */
+                sprintf(__('Pedido: #%s', 'woocommerce-khipu-gateway'), $order->get_order_number()),
+                /* translators: %s: código del cobro de Khipu */
+                sprintf(__('Cobro de Khipu: %s', 'woocommerce-khipu-gateway'), $payment_id),
+                /* translators: 1: monto, 2: moneda */
+                sprintf(__('Monto: %1$s %2$s', 'woocommerce-khipu-gateway'), $amount, $currency),
+                '',
+                $note,
+                '',
+                function_exists('admin_url') ? admin_url('admin.php?page=wc-orders&action=edit&id=' . (int) $order->get_id()) : '',
+            ));
+            // wc_mail() envía con el tipo de correo de WooCommerce (HTML por defecto, que pisa la
+            // cabecera): el texto va escapado y con los saltos de línea como <br>.
+            if (!wc_mail($to, $subject, nl2br(esc_html($body)))) {
+                throw new \RuntimeException('wc_mail devolvió false');
+            }
+        } catch (\Throwable $e) {
+            if (function_exists('wc_get_logger')) {
+                wc_get_logger()->warning(sprintf('Khipu: no se pudo enviar el correo del pago al pedido cancelado %d: %s', $order->get_id(), $e->getMessage()), array('source' => 'khipu'));
+            }
+        }
+    }
+
+    /**
+     * Pedido ya pagado (processing/completed) y aviso de otro cobro pagado: no se toca el pedido,
+     * pero se deja una nota para el comercio (una sola vez por cobro) por si el comprador pagó
+     * dos veces. Un cobro distinto del guardado se confirma con Khipu antes de anotarlo.
+     *
+     * @return array{0:int,1:string,2:string}
+     */
+    private function note_paid_twice($order, $payment_id, $other_check)
+    {
+        if ('' === $payment_id) {
+            return array(200, 'Notification already processed', '');
+        }
+        $noted = $order->get_meta(self::META_PAID_TWICE);
+        $noted = is_array($noted) ? $noted : array();
+        if (in_array($payment_id, $noted, true)) {
+            return array(200, 'Notification already processed', '');
+        }
+        if ($payment_id !== (string) $order->get_meta(self::META_PAYMENT_ID)) {
+            list($decision, $reason) = null !== $other_check ? $other_check : $this->check_other_payment($order, $payment_id);
+            if ('accept' !== $decision) {
+                if (function_exists('wc_get_logger')) {
+                    wc_get_logger()->warning(sprintf('Khipu webhook: order %d is already paid; payment %s was not confirmed: %s', $order->get_id(), sanitize_text_field($payment_id), $reason), array('source' => 'khipu'));
+                }
+                return 'retry' === $decision ? array(503, 'Payment could not be verified, retry later', '') : array(200, 'Notification already processed', '');
+            }
+        }
+        $noted[] = $payment_id;
+        $order->update_meta_data(self::META_PAID_TWICE, $noted);
+        $order->save();
+        $amount = number_format(self::expected_amount($order), absint(get_option('woocommerce_price_num_decimals', 2)), '.', '');
+        $paid_with = (string) $order->get_transaction_id();
+        if ('' === $paid_with && $payment_id === (string) $order->get_meta(self::META_PAYMENT_ID)) {
+            // Pedido marcado como pagado a mano antes del aviso: es el mismo cobro, no un pago doble.
+            $order->add_order_note(sprintf(
+                /* translators: 1: cobro de Khipu, 2: monto, 3: moneda */
+                __('Khipu confirmó el pago del cobro %1$s por %2$s %3$s. El pedido ya estaba marcado como pagado y no se modificó.', 'woocommerce-khipu-gateway'),
+                $payment_id,
+                $amount,
+                $order->get_currency()
+            ));
+            return array(200, 'Notification already processed', '');
+        }
+        $order->add_order_note('' !== $paid_with
+            /* translators: 1: cobro con que se pagó el pedido, 2: otro cobro pagado, 3: monto, 4: moneda */
+            ? sprintf(__('Khipu: el pedido ya estaba pagado con el cobro %1$s y Khipu informó otro pago, el cobro %2$s por %3$s %4$s. Revisa si el comprador pagó dos veces y, si es así, devuelve uno de los pagos.', 'woocommerce-khipu-gateway'), $paid_with, $payment_id, $amount, $order->get_currency())
+            /* translators: 1: otro cobro pagado, 2: monto, 3: moneda */
+            : sprintf(__('Khipu: el pedido ya estaba pagado y Khipu informó otro pago, el cobro %1$s por %2$s %3$s. Revisa si el comprador pagó dos veces y, si es así, devuelve uno de los pagos.', 'woocommerce-khipu-gateway'), $payment_id, $amount, $order->get_currency()));
+        if (function_exists('wc_get_logger')) {
+            wc_get_logger()->warning(sprintf('Khipu webhook: order %d was already paid (%s); payment %s was also paid', $order->get_id(), '' === $paid_with ? '?' : $paid_with, $payment_id), array('source' => 'khipu'));
+        }
+        return array(200, 'Notification noted: order was already paid', '');
     }
 
     /** Total del pedido redondeado a los decimales de la tienda, como se le cobró a Khipu. */
@@ -1380,6 +1541,8 @@ abstract class WC_Gateway_khipu_abstract extends WC_Payment_Gateway
     const META_PAYMENT_RECEIVER = '_khipu_payment_receiver';
     /** Cobros pagados avisados con el pedido ya cancelado (para anotar cada uno una sola vez). */
     const META_PAID_WHILE_CANCELLED = '_khipu_paid_while_cancelled';
+    /** Cobros pagados avisados con el pedido ya pagado con otro (para anotar cada uno una sola vez). */
+    const META_PAID_TWICE = '_khipu_paid_twice';
     const AJAX_CANCEL_ACTION = 'khipu_embedded_cancel';
 
     /**

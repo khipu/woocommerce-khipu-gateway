@@ -150,6 +150,8 @@ function woocommerce_gateway_khipu_init()
     // Se encola en segundo plano (prioridad 20: después de que WooCommerce libere el stock).
     add_action('woocommerce_order_status_cancelled', array('WC_Gateway_khipu_abstract', 'on_order_cancelled'), 20, 2);
     add_action(WC_Gateway_khipu_abstract::CANCELLED_PAYMENT_ACTION, array('WC_Gateway_khipu_abstract', 'delete_cancelled_payment'));
+    // El cobro sin usar tras pagar con uno anterior se borra en segundo plano (ver check_ipn_response).
+    add_action(WC_Gateway_khipu_abstract::STALE_PAYMENT_ACTION, array('WC_Gateway_khipu_abstract', 'run_stale_discard'), 10, 3);
     // Configuración por pasarela de versiones anteriores (llave y API key en texto plano): se borra una vez.
     add_action('admin_init', array('WC_Gateway_khipu_abstract', 'maybe_delete_legacy_settings'));
 
