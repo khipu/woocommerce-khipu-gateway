@@ -1,0 +1,440 @@
+<?php
+if ( ! defined( 'ABSPATH' ) ) { exit; }
+
+/**
+ * Estado de las credenciales de Khipu en la tienda.
+ *
+ * - API key rechazada: cuando la API de Khipu dice que la API key no sirve, Khipu se deja
+ *   de ofrecer y se avisa en el admin. La marca vale solo para las credenciales con las que
+ *   se hizo la llamada: si cambian (por el panel o por otra vía) deja de contar. Se vuelve
+ *   a probar sola cada hora, en segundo plano, y al guardar el panel.
+ * - Llave (secret) desactualizada: cuando varias notificaciones seguidas llegan con una
+ *   firma que no coincide, se avisa en el admin. Khipu sigue disponible.
+ *
+ * El ajuste «Habilitado» del comercio no se toca: al corregir la credencial, Khipu
+ * vuelve tal como estaba.
+ */
+class WC_Khipu_Credentials
+{
+    /**
+     * Marca de API key rechazada: array(
+     *   'ts' => int (primer rechazo), 'last_ts' => int, 'code' => int, 'endpoint' => string,
+     *   'fp' => string (huella de las credenciales rechazadas)).
+     */
+    const API_KEY_OPTION = 'woocommerce_khipu_api_key_rejected';
+
+    /** Correo de API key rechazada ya enviado para una huella (se inserta una sola vez). */
+    const API_KEY_MAIL_OPTION = 'woocommerce_khipu_api_key_rejected_mail';
+
+    /** Firmas de notificación que no coincidieron, seguidas: array('count' => int, 'ts' => int). */
+    const SIGNATURE_OPTION = 'woocommerce_khipu_signature_mismatch';
+
+    /** Firmas seguidas que no coinciden antes de avisar en el admin. */
+    const SIGNATURE_THRESHOLD = 3;
+
+    /** Segundos mínimos entre dos firmas que cuentan (y se registran). */
+    const SIGNATURE_MIN_INTERVAL = 60;
+
+    /** Sin firmas nuevas que no coincidan durante este tiempo, el aviso deja de mostrarse. */
+    const SIGNATURE_WARNING_TTL = 604800; // 7 días
+
+    /** Cada cuánto se vuelve a probar sola una API key rechazada. */
+    const RECHECK_INTERVAL = 3600;
+
+    /** Acción en segundo plano (Action Scheduler) que vuelve a probar la API key rechazada. */
+    const RECHECK_ACTION = 'khipu_recheck_api_key';
+
+    /**
+     * Una respuesta de la API de Khipu que dice que la API key no sirve: 401 (sin cuerpo o
+     * con JSON) o 403 sin cuerpo, que es lo que responde la API cuando la key no existe o
+     * expiró (verificado el 2026-12-04). Un 403 con cuerpo es otro motivo (por ejemplo, la
+     * cuenta no puede usar un medio de pago) y no cuenta.
+     *
+     * @param int    $code
+     * @param string $body
+     * @return bool
+     */
+    public static function is_rejection($code, $body = '')
+    {
+        $code = (int) $code;
+        $body = is_string($body) ? trim($body) : '';
+        if (403 === $code) {
+            return '' === $body;
+        }
+        if (401 === $code) {
+            return '' === $body || '{' === $body[0] || '[' === $body[0];
+        }
+        return false;
+    }
+
+    /**
+     * Huella de un par de credenciales (no guarda la API key).
+     *
+     * @param string $receiver_id
+     * @param string $api_key
+     * @return string
+     */
+    public static function fingerprint($receiver_id, $api_key)
+    {
+        return substr(hash('sha256', (string) $receiver_id . '|' . (string) $api_key), 0, 16);
+    }
+
+    /** Huella de las credenciales guardadas ahora en el panel. */
+    public static function current_fingerprint()
+    {
+        $settings = get_option('woocommerce_khipu_settings', array());
+        if (!is_array($settings)) {
+            $settings = array();
+        }
+        return self::fingerprint(
+            isset($settings['receiver_id']) ? $settings['receiver_id'] : '',
+            isset($settings['api_key']) ? $settings['api_key'] : ''
+        );
+    }
+
+    /**
+     * La marca vigente para las credenciales guardadas. Una marca de otras credenciales
+     * (cambiaron por cualquier vía) se borra.
+     *
+     * @return array|null
+     */
+    public static function api_key_rejection()
+    {
+        $value = get_option(self::API_KEY_OPTION, null);
+        if (!is_array($value)) {
+            return null;
+        }
+        if (empty($value['fp']) || !hash_equals((string) $value['fp'], self::current_fingerprint())) {
+            self::clear_api_key_rejection();
+            return null;
+        }
+        return $value;
+    }
+
+    /** @return bool */
+    public static function is_api_key_rejected()
+    {
+        return null !== self::api_key_rejection();
+    }
+
+    /**
+     * Revisa una respuesta de la API y, si rechaza la API key, deja la marca para esas
+     * credenciales.
+     *
+     * @param array|WP_Error $response    respuesta de wp_remote_*
+     * @param string         $endpoint    ruta llamada, sin datos del cobrador (para el aviso y el log)
+     * @param string         $receiver_id credenciales con las que se hizo la llamada
+     * @param string         $api_key
+     * @return bool true si la respuesta rechaza la API key
+     */
+    public static function check_response($response, $endpoint, $receiver_id, $api_key)
+    {
+        if (is_wp_error($response)) {
+            return false;
+        }
+        $code = (int) wp_remote_retrieve_response_code($response);
+        if (!self::is_rejection($code, wp_remote_retrieve_body($response))) {
+            return false;
+        }
+        self::mark_api_key_rejected($code, $endpoint, self::fingerprint($receiver_id, $api_key));
+        return true;
+    }
+
+    /**
+     * @param int    $code
+     * @param string $endpoint
+     * @param string $fp huella de las credenciales rechazadas
+     */
+    public static function mark_api_key_rejected($code, $endpoint, $fp)
+    {
+        // Una respuesta que llega tarde, de credenciales que ya se cambiaron, no marca nada.
+        if (!hash_equals(self::current_fingerprint(), (string) $fp)) {
+            return;
+        }
+        $now = time();
+        $previous = get_option(self::API_KEY_OPTION, null);
+        $same = is_array($previous) && isset($previous['fp']) && $previous['fp'] === $fp;
+        update_option(self::API_KEY_OPTION, array(
+            'ts'         => $same && !empty($previous['ts']) ? (int) $previous['ts'] : $now,
+            'last_ts'    => $now,
+            'code'       => (int) $code,
+            'endpoint'   => (string) $endpoint,
+            'fp'         => (string) $fp,
+        ), true);
+        if (function_exists('wc_get_logger')) {
+            wc_get_logger()->error(
+                sprintf('Khipu: la API respondió HTTP %d en %s; Khipu deja de ofrecerse hasta que la API acepte la API key.', (int) $code, $endpoint),
+                array('source' => 'khipu')
+            );
+        }
+        // El registro del correo es de otras credenciales: estas tienen su propio correo.
+        $mailed = get_option(self::API_KEY_MAIL_OPTION, false);
+        if (false !== $mailed && (string) $mailed !== (string) $fp) {
+            delete_option(self::API_KEY_MAIL_OPTION);
+        }
+        if (self::claim_mail($fp)) {
+            self::mail_api_key_rejected((int) $code);
+        }
+        self::schedule_recheck();
+    }
+
+    public static function clear_api_key_rejection()
+    {
+        $had = false !== get_option(self::API_KEY_OPTION, false);
+        if ($had) {
+            delete_option(self::API_KEY_OPTION);
+        }
+        if (false !== get_option(self::API_KEY_MAIL_OPTION, false)) {
+            delete_option(self::API_KEY_MAIL_OPTION);
+        }
+        if ($had) {
+            self::unschedule_recheck();
+        }
+        if ($had && function_exists('wc_get_logger')) {
+            wc_get_logger()->info('Khipu: la marca de API key rechazada se borró; Khipu vuelve a ofrecerse.', array('source' => 'khipu'));
+        }
+    }
+
+    /** ¿Se puede usar Action Scheduler en este momento del request? */
+    private static function scheduler_ready()
+    {
+        if (!function_exists('as_schedule_single_action') || !function_exists('as_get_scheduled_actions') || !function_exists('as_unschedule_all_actions')) {
+            return false;
+        }
+        if (class_exists('ActionScheduler') && method_exists('ActionScheduler', 'is_initialized')) {
+            return (bool) ActionScheduler::is_initialized();
+        }
+        return true;
+    }
+
+    /**
+     * Agenda la próxima prueba de la API key rechazada, una hora más adelante, si no hay
+     * una pendiente. Sin Action Scheduler no se agenda nada: la API key se vuelve a probar
+     * al guardar el panel.
+     */
+    public static function schedule_recheck()
+    {
+        if (!self::scheduler_ready()) {
+            return;
+        }
+        $pending = as_get_scheduled_actions(array(
+            'hook'     => self::RECHECK_ACTION,
+            'group'    => 'khipu',
+            'status'   => 'pending',
+            'per_page' => 1,
+        ), 'ids');
+        if (!empty($pending)) {
+            return;
+        }
+        as_schedule_single_action(time() + self::RECHECK_INTERVAL, self::RECHECK_ACTION, array(), 'khipu');
+    }
+
+    /** Cancela la prueba pendiente (la marca se borró). */
+    public static function unschedule_recheck()
+    {
+        if (!self::scheduler_ready()) {
+            return;
+        }
+        as_unschedule_all_actions(self::RECHECK_ACTION, array(), 'khipu');
+    }
+
+    /**
+     * Inserta el registro del correo para esta huella; solo el request que lo inserta
+     * manda el correo (INSERT IGNORE es atómico, a diferencia de leer y luego escribir).
+     *
+     * @param string $fp
+     * @return bool
+     */
+    private static function claim_mail($fp)
+    {
+        global $wpdb;
+        if (!isset($wpdb) || !is_object($wpdb)) {
+            return false;
+        }
+        $inserted = $wpdb->query($wpdb->prepare(
+            "INSERT IGNORE INTO {$wpdb->options} (option_name, option_value, autoload) VALUES (%s, %s, 'no')",
+            self::API_KEY_MAIL_OPTION,
+            (string) $fp
+        ));
+        wp_cache_delete('notoptions', 'options');
+        wp_cache_delete(self::API_KEY_MAIL_OPTION, 'options');
+        return 1 === (int) $inserted;
+    }
+
+    /**
+     * ¿Tiene la cabecera la forma de una firma de Khipu? `t` en milisegundos, no del
+     * futuro ni de hace más de 7 días (Khipu reintenta las notificaciones), y `s` un
+     * HMAC-SHA256 en base64. Lo que no tiene esa forma no cuenta para el aviso.
+     *
+     * @param string $t
+     * @param string $s
+     * @return bool
+     */
+    public static function is_well_formed_signature($t, $s)
+    {
+        if (!preg_match('/^\d{13}$/', (string) $t) || !preg_match('#^[A-Za-z0-9+/]{43}=$#', (string) $s)) {
+            return false;
+        }
+        // Los 10 primeros dígitos son los segundos (los 13 no caben en un entero de 32 bits).
+        $seconds = (int) substr((string) $t, 0, 10);
+        $now = time();
+        return $seconds <= $now + 300 && $seconds >= $now - self::SIGNATURE_WARNING_TTL;
+    }
+
+    /**
+     * Una notificación con forma de Khipu llegó con una firma que no coincide con la Llave.
+     * Cuenta como mucho una por minuto, y solo entonces escribe y registra.
+     */
+    public static function record_signature_mismatch()
+    {
+        $value = get_option(self::SIGNATURE_OPTION, array());
+        $count = is_array($value) && isset($value['count']) ? (int) $value['count'] : 0;
+        $ts = is_array($value) && isset($value['ts']) ? (int) $value['ts'] : 0;
+        if ($ts > 0 && (time() - $ts) < self::SIGNATURE_MIN_INTERVAL) {
+            return;
+        }
+        update_option(self::SIGNATURE_OPTION, array('count' => $count + 1, 'ts' => time()), false);
+        if (function_exists('wc_get_logger')) {
+            wc_get_logger()->warning(
+                sprintf('Khipu webhook: la firma de la notificación no coincide con la Llave configurada (%d seguidas).', $count + 1),
+                array('source' => 'khipu')
+            );
+        }
+    }
+
+    /** Una notificación llegó con la firma correcta, o se guardó el panel. */
+    public static function record_signature_match()
+    {
+        if (false !== get_option(self::SIGNATURE_OPTION, false)) {
+            delete_option(self::SIGNATURE_OPTION);
+        }
+    }
+
+    /** @return array|null array('count', 'ts') si hay que avisar */
+    public static function signature_warning()
+    {
+        $value = get_option(self::SIGNATURE_OPTION, null);
+        if (!is_array($value) || !isset($value['count']) || (int) $value['count'] < self::SIGNATURE_THRESHOLD) {
+            return null;
+        }
+        if (empty($value['ts']) || (time() - (int) $value['ts']) > self::SIGNATURE_WARNING_TTL) {
+            return null;
+        }
+        return $value;
+    }
+
+    /**
+     * Fija el código HTTP de la respuesta. WooCommerce ya envió su propio estado (200) antes
+     * de llamar a la pasarela; con PHP-FPM/CGI http_response_code() no lo reemplaza (y desde
+     * PHP 8.5 además avisa), así que se usa header() con la línea de estado.
+     *
+     * @param int $code
+     */
+    public static function send_status($code)
+    {
+        $file = '';
+        $line = 0;
+        if (headers_sent($file, $line)) {
+            if (function_exists('wc_get_logger')) {
+                wc_get_logger()->warning(
+                    sprintf('Khipu webhook: no se pudo fijar HTTP %d porque la salida ya empezó en %s:%d.', (int) $code, $file, $line),
+                    array('source' => 'khipu')
+                );
+            }
+            return;
+        }
+        if (function_exists('status_header')) {
+            status_header((int) $code);
+            return;
+        }
+        $protocol = isset($_SERVER['SERVER_PROTOCOL']) && is_string($_SERVER['SERVER_PROTOCOL']) ? $_SERVER['SERVER_PROTOCOL'] : 'HTTP/1.1';
+        header($protocol . ' ' . (int) $code, true, (int) $code);
+    }
+
+    /** URL del panel de Khipu (la fila visible es la de transferencia normal). */
+    public static function settings_url()
+    {
+        return admin_url('admin.php?page=wc-settings&tab=checkout&section=' . WC_Gateway_khipu_regular_transfer::ID);
+    }
+
+    /** admin_notices: avisos que no se descartan mientras dure el problema. */
+    public static function admin_notices()
+    {
+        if (!current_user_can('manage_woocommerce')) {
+            return;
+        }
+        $rejection = self::api_key_rejection();
+        if (null !== $rejection) {
+            ?>
+            <div class="notice notice-error">
+                <p>
+                    <strong><?php esc_html_e('Khipu está deshabilitado en tu checkout', 'woocommerce-khipu-gateway'); ?></strong>:
+                    <?php echo esc_html(sprintf(
+                        /* translators: 1: fecha y hora, 2: código HTTP */
+                        __('desde el %1$s la API de Khipu rechaza la API key configurada (HTTP %2$d). Revisa la API key en WooCommerce › Ajustes › Pagos › Khipu y guarda los cambios: Khipu vuelve a aparecer cuando la API la acepte.', 'woocommerce-khipu-gateway'),
+                        wp_date(get_option('date_format') . ' ' . get_option('time_format'), (int) $rejection['ts']),
+                        (int) $rejection['code']
+                    )); ?>
+                    <a href="<?php echo esc_url(self::settings_url()); ?>"><?php esc_html_e('Ir a la configuración de Khipu', 'woocommerce-khipu-gateway'); ?></a>
+                </p>
+            </div>
+            <?php
+        }
+        $signature = self::signature_warning();
+        if (null !== $signature) {
+            ?>
+            <div class="notice notice-warning">
+                <p>
+                    <strong><?php esc_html_e('Revisa la Llave de Khipu', 'woocommerce-khipu-gateway'); ?></strong>:
+                    <?php echo esc_html(sprintf(
+                        /* translators: %d: cantidad de notificaciones */
+                        __('las últimas %d notificaciones de pago recibidas no coinciden con la Llave configurada. Si es tu caso, los pedidos pagados con Khipu pueden quedar pendientes: revisa que la Llave del panel sea la de tu cuenta de cobrador de Khipu y guarda los cambios.', 'woocommerce-khipu-gateway'),
+                        (int) $signature['count']
+                    )); ?>
+                    <a href="<?php echo esc_url(self::settings_url()); ?>"><?php esc_html_e('Ir a la configuración de Khipu', 'woocommerce-khipu-gateway'); ?></a>
+                </p>
+            </div>
+            <?php
+        }
+    }
+
+    /**
+     * Correo al comercio la primera vez que la API rechaza la API key. Va al destinatario
+     * del correo «Nuevo pedido» de WooCommerce o, si no hay, al administrador. Un fallo
+     * solo queda en el log.
+     *
+     * @param int $code
+     */
+    private static function mail_api_key_rejected($code)
+    {
+        try {
+            $to = '';
+            $new_order = get_option('woocommerce_new_order_settings', array());
+            if (is_array($new_order) && !empty($new_order['recipient'])) {
+                $to = (string) $new_order['recipient'];
+            }
+            if ('' === $to) {
+                $to = (string) get_option('admin_email');
+            }
+            if ('' === $to) {
+                return;
+            }
+            $subject = sprintf(
+                /* translators: %s: nombre de la tienda */
+                __('[%s] Khipu está deshabilitado en tu checkout', 'woocommerce-khipu-gateway'),
+                wp_specialchars_decode(get_bloginfo('name'), ENT_QUOTES)
+            );
+            $message = sprintf(
+                /* translators: 1: código HTTP, 2: URL de la configuración */
+                __("La API de Khipu rechazó la API key configurada en tu tienda (HTTP %1\$d), así que Khipu dejó de aparecer en el checkout.\n\nPara volver a recibir pagos con Khipu, revisa que la API key sea una vigente de tu cuenta de Khipu (si no la tienes, crea una nueva), pégala en WooCommerce › Ajustes › Pagos › Khipu y guarda los cambios:\n%2\$s\n\nKhipu vuelve a aparecer en cuanto la API acepte la API key.", 'woocommerce-khipu-gateway'),
+                $code,
+                self::settings_url()
+            );
+            wp_mail($to, $subject, $message);
+        } catch (\Throwable $e) {
+            if (function_exists('wc_get_logger')) {
+                wc_get_logger()->warning(sprintf('Khipu: no se pudo enviar el correo de API key rechazada: %s', $e->getMessage()), array('source' => 'khipu'));
+            }
+        }
+    }
+}
