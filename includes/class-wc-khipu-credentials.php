@@ -7,7 +7,8 @@ if ( ! defined( 'ABSPATH' ) ) { exit; }
  * - API key rechazada: cuando la API de Khipu dice que la API key no sirve, Khipu se deja
  *   de ofrecer y se avisa en el admin. La marca vale solo para las credenciales con las que
  *   se hizo la llamada: si cambian (por el panel o por otra vía) deja de contar. Se vuelve
- *   a probar sola cada hora, en segundo plano, y al guardar el panel.
+ *   a probar sola en segundo plano (a los 5 minutos y después cada hora) y al guardar el
+ *   panel.
  * - Llave (secret) desactualizada: cuando varias notificaciones seguidas llegan con una
  *   firma que no coincide, se avisa en el admin. Khipu sigue disponible.
  *
@@ -40,6 +41,9 @@ class WC_Khipu_Credentials
 
     /** Cada cuánto se vuelve a probar sola una API key rechazada. */
     const RECHECK_INTERVAL = 3600;
+
+    /** Cuánto después de marcarla se prueba por primera vez. */
+    const RECHECK_FIRST_INTERVAL = 300;
 
     /** Acción en segundo plano (Action Scheduler) que vuelve a probar la API key rechazada. */
     const RECHECK_ACTION = 'khipu_recheck_api_key';
@@ -129,15 +133,25 @@ class WC_Khipu_Credentials
      */
     public static function check_response($response, $endpoint, $receiver_id, $api_key)
     {
+        if (!self::response_rejects_api_key($response)) {
+            return false;
+        }
+        self::mark_api_key_rejected((int) wp_remote_retrieve_response_code($response), $endpoint, self::fingerprint($receiver_id, $api_key));
+        return true;
+    }
+
+    /**
+     * ¿Rechaza la API key esta respuesta de la API? No deja ninguna marca.
+     *
+     * @param array|WP_Error $response respuesta de wp_remote_*
+     * @return bool
+     */
+    public static function response_rejects_api_key($response)
+    {
         if (is_wp_error($response)) {
             return false;
         }
-        $code = (int) wp_remote_retrieve_response_code($response);
-        if (!self::is_rejection($code, wp_remote_retrieve_body($response))) {
-            return false;
-        }
-        self::mark_api_key_rejected($code, $endpoint, self::fingerprint($receiver_id, $api_key));
-        return true;
+        return self::is_rejection((int) wp_remote_retrieve_response_code($response), wp_remote_retrieve_body($response));
     }
 
     /**
@@ -175,7 +189,11 @@ class WC_Khipu_Credentials
         if (self::claim_mail($fp)) {
             self::mail_api_key_rejected((int) $code);
         }
-        self::schedule_recheck();
+        // La primera prueba de una marca nueva es a los 5 minutos; las siguientes, cada hora.
+        if (!$same) {
+            self::unschedule_recheck();
+        }
+        self::schedule_recheck($same ? self::RECHECK_INTERVAL : self::RECHECK_FIRST_INTERVAL);
     }
 
     public static function clear_api_key_rejection()
@@ -208,11 +226,12 @@ class WC_Khipu_Credentials
     }
 
     /**
-     * Agenda la próxima prueba de la API key rechazada, una hora más adelante, si no hay
-     * una pendiente. Sin Action Scheduler no se agenda nada: la API key se vuelve a probar
-     * al guardar el panel.
+     * Agenda la próxima prueba de la API key rechazada, si no hay una pendiente. Sin
+     * Action Scheduler no se agenda nada: la API key se vuelve a probar al guardar el panel.
+     *
+     * @param int $delay segundos hasta la prueba
      */
-    public static function schedule_recheck()
+    public static function schedule_recheck($delay = self::RECHECK_INTERVAL)
     {
         if (!self::scheduler_ready()) {
             return;
@@ -226,7 +245,7 @@ class WC_Khipu_Credentials
         if (!empty($pending)) {
             return;
         }
-        as_schedule_single_action(time() + self::RECHECK_INTERVAL, self::RECHECK_ACTION, array(), 'khipu');
+        as_schedule_single_action(time() + max(0, (int) $delay), self::RECHECK_ACTION, array(), 'khipu');
     }
 
     /** Cancela la prueba pendiente (la marca se borró). */

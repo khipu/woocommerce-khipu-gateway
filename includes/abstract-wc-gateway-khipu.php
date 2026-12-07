@@ -479,7 +479,7 @@ abstract class WC_Gateway_khipu_abstract extends WC_Payment_Gateway
             return $this->comm_error();
         }
 
-        if (WC_Khipu_Credentials::check_response($response, '/v3/payments', $this->receiver_id, $this->api_key)) {
+        if ($this->confirm_api_key_rejection($response, '/v3/payments')) {
             // Khipu ya no se ofrece en el checkout; este comprador elige otro medio.
             return "<div class='woocommerce-error'>" . esc_html__('Khipu no está disponible en este momento. Elige otro medio de pago.', 'woocommerce-khipu-gateway') . "</div>";
         }
@@ -1366,9 +1366,35 @@ abstract class WC_Gateway_khipu_abstract extends WC_Payment_Gateway
     }
 
     /**
+     * Una respuesta que rechaza la API key en otra llamada se verifica con una consulta de
+     * medios antes de marcarla: la marca queda solo si la consulta también la rechaza. Si la
+     * consulta la acepta o no se puede hacer, no hay marca y la respuesta original sigue su
+     * manejo de error habitual.
+     *
+     * @param array|WP_Error $response respuesta de la llamada original
+     * @param string         $endpoint ruta de la llamada original (para el aviso y el log)
+     * @return bool true si la API key quedó marcada como rechazada
+     */
+    private function confirm_api_key_rejection($response, $endpoint)
+    {
+        if (!WC_Khipu_Credentials::response_rejects_api_key($response)) {
+            return false;
+        }
+        $check = wp_remote_get($this->payment_methods_url(), array(
+            'headers' => self::build_api_headers($this->api_key),
+            'timeout' => 10,
+        ));
+        if (!WC_Khipu_Credentials::response_rejects_api_key($check)) {
+            return false;
+        }
+        return WC_Khipu_Credentials::check_response($response, $endpoint, $this->receiver_id, $this->api_key);
+    }
+
+    /**
      * Acción en segundo plano (WC_Khipu_Credentials::RECHECK_ACTION): vuelve a probar la API
      * key rechazada con una consulta de medios. Si la API la acepta, Khipu vuelve a
-     * ofrecerse; si no, se prueba de nuevo en una hora.
+     * ofrecerse; si no, se prueba de nuevo en una hora. La primera prueba corre a los
+     * 5 minutos de la marca.
      */
     public static function run_api_key_recheck()
     {
@@ -1432,7 +1458,7 @@ abstract class WC_Gateway_khipu_abstract extends WC_Payment_Gateway
             return null;
         }
         // La API rechazó la API key: no hay medios ni se consulta desde aquí. La vuelve a probar
-        // run_api_key_recheck() cada hora, y el panel al guardar.
+        // run_api_key_recheck() (a los 5 minutos y después cada hora), y el panel al guardar.
         if (WC_Khipu_Credentials::is_api_key_rejected()) {
             return null;
         }
