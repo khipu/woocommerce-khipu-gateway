@@ -4,7 +4,7 @@ if ( ! defined( 'ABSPATH' ) ) { exit; }
 
 abstract class WC_Gateway_khipu_abstract extends WC_Payment_Gateway
 {
-    const PLUGIN_VERSION = '4.3.2';
+    const PLUGIN_VERSION = '4.3.3';
     const API_VERSION = '3.0';
 
     /** Opción de WordPress compartida por todas las pasarelas Khipu (un solo panel). */
@@ -107,6 +107,10 @@ abstract class WC_Gateway_khipu_abstract extends WC_Payment_Gateway
      */
     public function is_offered()
     {
+        // Con la API key rechazada no se ofrece Khipu ni se consulta la API (ver WC_Khipu_Credentials).
+        if (WC_Khipu_Credentials::is_api_key_rejected()) {
+            return false;
+        }
         return parent::is_available() && $this->is_valid_for_use();
     }
 
@@ -475,6 +479,11 @@ abstract class WC_Gateway_khipu_abstract extends WC_Payment_Gateway
             return $this->comm_error();
         }
 
+        if ($this->confirm_api_key_rejection($response, '/v3/payments')) {
+            // Khipu ya no se ofrece en el checkout; este comprador elige otro medio.
+            return "<div class='woocommerce-error'>" . esc_html__('Khipu no está disponible en este momento. Elige otro medio de pago.', 'woocommerce-khipu-gateway') . "</div>";
+        }
+
         $response_body = wp_remote_retrieve_body($response);
         $createPaymentResponse = json_decode($response_body);
 
@@ -514,29 +523,29 @@ abstract class WC_Gateway_khipu_abstract extends WC_Payment_Gateway
     function check_ipn_response()
     {
         @ob_clean();
-        http_response_code(401);
+        WC_Khipu_Credentials::send_status(401);
 
         // Sin llave secreta configurada la firma se podría calcular con llave vacía.
         if ('' === (string) $this->secret) {
-            http_response_code(401);
+            WC_Khipu_Credentials::send_status(401);
             exit('Not configured');
         }
 
         // La cabecera se comprueba antes de leer el cuerpo: sin ella no hay nada que firmar.
         $signature = isset($_SERVER['HTTP_X_KHIPU_SIGNATURE']) ? (string) $_SERVER['HTTP_X_KHIPU_SIGNATURE'] : '';
         if ('' === $signature) {
-            http_response_code(401);
+            WC_Khipu_Credentials::send_status(401);
             exit("Missing signature");
         }
         // Un cuerpo grande no es de Khipu: no se lee entero ni se firma.
         $content_length = isset($_SERVER['CONTENT_LENGTH']) ? (int) $_SERVER['CONTENT_LENGTH'] : 0;
         if ($content_length > self::NOTIFICATION_MAX_BYTES) {
-            http_response_code(413);
+            WC_Khipu_Credentials::send_status(413);
             exit('Payload too large');
         }
         $raw_post = (string) file_get_contents('php://input', false, null, 0, self::NOTIFICATION_MAX_BYTES + 1);
         if (strlen($raw_post) > self::NOTIFICATION_MAX_BYTES) {
-            http_response_code(413);
+            WC_Khipu_Credentials::send_status(413);
             exit('Payload too large');
         }
 
@@ -556,19 +565,24 @@ abstract class WC_Gateway_khipu_abstract extends WC_Payment_Gateway
         $hmac_base64 = base64_encode(hash_hmac('sha256', $t_value . '.' . $raw_post, $this->secret, true));
 
         if ('' === $s_value || !hash_equals($hmac_base64, $s_value)) {
-            http_response_code(401);
+            // Solo una notificación con forma de Khipu cuenta para el aviso de la Llave.
+            if (WC_Khipu_Credentials::is_well_formed_signature($t_value, $s_value)) {
+                WC_Khipu_Credentials::record_signature_mismatch();
+            }
+            WC_Khipu_Credentials::send_status(401);
             exit("Invalid signature");
         }
+        WC_Khipu_Credentials::record_signature_match();
 
         $paymentResponse = json_decode($raw_post);
         if (!$paymentResponse) {
-            http_response_code(401);
+            WC_Khipu_Credentials::send_status(401);
             exit("No payment response for payment ID");
         }
 
         $order = $this->get_order($paymentResponse);
         if (false === $order) {
-            http_response_code(401);
+            WC_Khipu_Credentials::send_status(401);
             exit("No order for payment response");
         }
         if (!$order) {
@@ -577,19 +591,19 @@ abstract class WC_Gateway_khipu_abstract extends WC_Payment_Gateway
             if (function_exists('wc_get_logger')) {
                 wc_get_logger()->warning(sprintf('Khipu webhook: no order for notification (payment_id %s)', isset($paymentResponse->payment_id) && is_scalar($paymentResponse->payment_id) ? sanitize_text_field((string) $paymentResponse->payment_id) : '?'), array('source' => 'khipu'));
             }
-            http_response_code(200);
+            WC_Khipu_Credentials::send_status(200);
             exit("No order for payment response");
         }
 
         if (!in_array($order->get_payment_method(), self::GATEWAY_IDS, true)) {
-            http_response_code(401);
+            WC_Khipu_Credentials::send_status(401);
             exit('Order is not a Khipu order');
         }
 
         $expected = self::expected_amount($order);
         $posted_amount = isset($paymentResponse->amount) ? $paymentResponse->amount : null;
         if (!self::amount_matches($posted_amount, $order)) {
-            http_response_code(401);
+            WC_Khipu_Credentials::send_status(401);
             exit('Wrong amount. Expected: ' . esc_html((string) $expected) . ' got ' . esc_html(is_scalar($posted_amount) ? (string) $posted_amount : gettype($posted_amount)));
         }
 
@@ -606,13 +620,13 @@ abstract class WC_Gateway_khipu_abstract extends WC_Payment_Gateway
         $lock_name = 'khipu_order_' . $order->get_id();
         $locked = '1' === (string) $wpdb->get_var($wpdb->prepare('SELECT GET_LOCK(%s, 5)', $lock_name));
         if (!$locked) {
-            http_response_code(503);
+            WC_Khipu_Credentials::send_status(503);
             exit('Order busy, retry later');
         }
         $order = $this->reload_order($order->get_id());
         if (!$order) {
             $this->release_order_lock($lock_name);
-            http_response_code(200);
+            WC_Khipu_Credentials::send_status(200);
             exit("No order for payment response");
         }
         $currency = isset($paymentResponse->currency) && is_string($paymentResponse->currency) ? $paymentResponse->currency : '';
@@ -623,7 +637,7 @@ abstract class WC_Gateway_khipu_abstract extends WC_Payment_Gateway
         if ('' !== $stale_id) {
             self::schedule_stale_discard($order->get_id(), $stale_id, $payment_id);
         }
-        http_response_code($code);
+        WC_Khipu_Credentials::send_status($code);
         exit($message);
     }
 
@@ -1272,6 +1286,10 @@ abstract class WC_Gateway_khipu_abstract extends WC_Payment_Gateway
      */
     public function process_admin_options()
     {
+        // Medios consultados con las credenciales de antes de guardar: si no cambian y la
+        // comprobación de abajo falla un momento, se siguen usando.
+        $previous_fingerprint = WC_Khipu_Credentials::fingerprint($this->receiver_id, $this->api_key);
+        $previous_cache = get_option('woocommerce_gateway_khipu_payment_methods');
         $saved = parent::process_admin_options();
         // El mismo request dibuja el panel de nuevo: se refrescan las credenciales del objeto.
         $this->init_settings();
@@ -1281,6 +1299,15 @@ abstract class WC_Gateway_khipu_abstract extends WC_Payment_Gateway
         // La lista de medios se cachea 30 s sin distinguir credenciales: al
         // guardar el panel se descarta para que las casillas reflejen la cuenta nueva.
         delete_option('woocommerce_gateway_khipu_payment_methods');
+        // Al guardar, el aviso de firmas que no coinciden se vuelve a contar desde cero.
+        WC_Khipu_Credentials::record_signature_match();
+        $last_good = null;
+        if (is_array($previous_cache) && !empty($previous_cache['methods'])
+            && hash_equals($previous_fingerprint, WC_Khipu_Credentials::fingerprint($this->receiver_id, $this->api_key))
+        ) {
+            $last_good = $previous_cache['methods'];
+        }
+        $this->validate_api_key($last_good);
 
         if (isset($_POST['khipu_after_refund_status'])) {
             $posted = wc_clean(wp_unslash($_POST['khipu_after_refund_status']));
@@ -1300,23 +1327,154 @@ abstract class WC_Gateway_khipu_abstract extends WC_Payment_Gateway
         return $saved;
     }
 
+    /**
+     * Al guardar el panel se prueba la API key con una consulta de medios. Si la API la
+     * acepta, Khipu vuelve a ofrecerse; si la rechaza, queda deshabilitado y se avisa en
+     * el panel. Un error pasajero no cambia el estado: se avisa y se puede volver a guardar.
+     *
+     * @param array|object|null $last_good medios consultados antes con estas mismas credenciales
+     */
+    protected function validate_api_key($last_good = null)
+    {
+        if (!$this->receiver_id || !$this->api_key) {
+            // Sin credenciales no hay API key que la API pueda rechazar.
+            WC_Khipu_Credentials::clear_api_key_rejection();
+            return;
+        }
+        $response = wp_remote_get($this->payment_methods_url(), array(
+            'headers' => self::build_api_headers($this->api_key),
+            'timeout' => 10,
+        ));
+        if (WC_Khipu_Credentials::check_response($response, '/v3/merchants/{id}/paymentMethods', $this->receiver_id, $this->api_key)) {
+            if (class_exists('WC_Admin_Settings')) {
+                WC_Admin_Settings::add_error(__('La API de Khipu rechazó la API key. Revisa que sea una API key vigente de tu cuenta de Khipu: mientras tanto, Khipu no aparece en el checkout.', 'woocommerce-khipu-gateway'));
+            }
+            return;
+        }
+        $methods = self::decode_payment_methods($response);
+        if (null !== $methods) {
+            WC_Khipu_Credentials::clear_api_key_rejection();
+            update_option('woocommerce_gateway_khipu_payment_methods', array('methods' => $methods, 'ts' => time()));
+            return;
+        }
+        // No se pudo comprobar: se anota el fallo para que el panel, que se dibuja en este
+        // mismo request, no repita la consulta.
+        $this->cache_payment_methods_failure($last_good);
+        if (WC_Khipu_Credentials::is_api_key_rejected() && class_exists('WC_Admin_Settings')) {
+            WC_Admin_Settings::add_error(__('No se pudo comprobar la API key con Khipu en este momento. Vuelve a guardar en unos minutos para habilitar Khipu.', 'woocommerce-khipu-gateway'));
+        }
+    }
+
+    /**
+     * Una respuesta que rechaza la API key en otra llamada se verifica con una consulta de
+     * medios antes de marcarla: la marca queda solo si la consulta también la rechaza. Si la
+     * consulta la acepta o no se puede hacer, no hay marca y la respuesta original sigue su
+     * manejo de error habitual.
+     *
+     * @param array|WP_Error $response respuesta de la llamada original
+     * @param string         $endpoint ruta de la llamada original (para el aviso y el log)
+     * @return bool true si la API key quedó marcada como rechazada
+     */
+    private function confirm_api_key_rejection($response, $endpoint)
+    {
+        if (!WC_Khipu_Credentials::response_rejects_api_key($response)) {
+            return false;
+        }
+        $check = wp_remote_get($this->payment_methods_url(), array(
+            'headers' => self::build_api_headers($this->api_key),
+            'timeout' => 10,
+        ));
+        if (!WC_Khipu_Credentials::response_rejects_api_key($check)) {
+            return false;
+        }
+        return WC_Khipu_Credentials::check_response($response, $endpoint, $this->receiver_id, $this->api_key);
+    }
+
+    /**
+     * Acción en segundo plano (WC_Khipu_Credentials::RECHECK_ACTION): vuelve a probar la API
+     * key rechazada con una consulta de medios. Si la API la acepta, Khipu vuelve a
+     * ofrecerse; si no, se prueba de nuevo en una hora. La primera prueba corre a los
+     * 5 minutos de la marca.
+     */
+    public static function run_api_key_recheck()
+    {
+        if (!WC_Khipu_Credentials::is_api_key_rejected()) {
+            return;
+        }
+        $settings = get_option(self::SETTINGS_OPTION, array());
+        $receiver_id = is_array($settings) && isset($settings['receiver_id']) ? (string) $settings['receiver_id'] : '';
+        $api_key = is_array($settings) && isset($settings['api_key']) ? (string) $settings['api_key'] : '';
+        if ('' === $receiver_id || '' === $api_key) {
+            WC_Khipu_Credentials::clear_api_key_rejection();
+            return;
+        }
+        $response = wp_remote_get(self::payment_methods_url_for($receiver_id), array(
+            'headers' => self::build_api_headers($api_key),
+            'timeout' => 10,
+        ));
+        if (!WC_Khipu_Credentials::check_response($response, '/v3/merchants/{id}/paymentMethods', $receiver_id, $api_key)) {
+            $methods = self::decode_payment_methods($response);
+            if (null !== $methods) {
+                WC_Khipu_Credentials::clear_api_key_rejection();
+                update_option('woocommerce_gateway_khipu_payment_methods', array('methods' => $methods, 'ts' => time()));
+                return;
+            }
+        }
+        // Rechazo o error pasajero: la próxima prueba queda agendada.
+        WC_Khipu_Credentials::schedule_recheck();
+    }
+
+    /** URL de la consulta de medios de pago de la cuenta. */
+    private function payment_methods_url()
+    {
+        return self::payment_methods_url_for($this->receiver_id);
+    }
+
+    /** @param string $receiver_id */
+    private static function payment_methods_url_for($receiver_id)
+    {
+        return 'https://payment-api.khipu.com/v3/merchants/' . rawurlencode((string) $receiver_id) . '/paymentMethods';
+    }
+
+    /**
+     * Los medios de una respuesta de la consulta: solo un 200 con JSON (objeto o lista).
+     *
+     * @param array|WP_Error $http_response
+     * @return array|object|null null si la respuesta no sirve
+     */
+    private static function decode_payment_methods($http_response)
+    {
+        if (is_wp_error($http_response) || 200 !== (int) wp_remote_retrieve_response_code($http_response)) {
+            return null;
+        }
+        $decoded = json_decode((string) wp_remote_retrieve_body($http_response));
+        return (is_array($decoded) || is_object($decoded)) ? $decoded : null;
+    }
+
     function get_payment_methods()
     {
         $response = get_option('woocommerce_gateway_khipu_payment_methods');
         if (!$this->receiver_id || !$this->api_key) {
             return null;
         }
+        // La API rechazó la API key: no hay medios ni se consulta desde aquí. La vuelve a probar
+        // run_api_key_recheck() (a los 5 minutos y después cada hora), y el panel al guardar.
+        if (WC_Khipu_Credentials::is_api_key_rejected()) {
+            return null;
+        }
 
-        if (!$response || !$response['ts'] || (time() - (int)$response['ts']) > 30) {
+        // Tras un fallo, la espera la fija cache_payment_methods_failure(); tras un éxito, 30 s.
+        $failed_wait = (is_array($response) && !empty($response['wait'])) ? (int) $response['wait'] : 0;
+        $wait = $failed_wait > 0 ? $failed_wait : 30;
+        if (!$response || !$response['ts'] || (time() - (int)$response['ts']) > $wait) {
             // Último resultado bueno: si Khipu falla un momento, el checkout no pierde sus medios.
             $last_good = (is_array($response) && !empty($response['methods'])) ? $response['methods'] : null;
             unset($response);
-            $payments_url = 'https://payment-api.khipu.com/v3/merchants/' . $this->receiver_id . '/paymentMethods';
 
             // --- reemplazo de cURL por WP HTTP API ---
             $headers = self::build_api_headers($this->api_key);
 
-            $http_response = wp_remote_get( $payments_url, array(
+            $http_response = wp_remote_get( $this->payment_methods_url(), array(
                 'headers' => $headers,
                 'timeout' => 20,
             ) );
@@ -1328,40 +1486,51 @@ abstract class WC_Gateway_khipu_abstract extends WC_Payment_Gateway
                         array( 'source' => 'khipu' )
                     );
                 }
-                $this->cache_payment_methods_failure($last_good);
+                $this->cache_payment_methods_failure($last_good, $failed_wait);
                 return $last_good;
             }
 
-            $http_code = (int) wp_remote_retrieve_response_code( $http_response );
-            if ( 200 === $http_code ) {
-                $body_raw = wp_remote_retrieve_body( $http_response );
-                $paymentsMethodsResponse = json_decode( $body_raw );
+            if (WC_Khipu_Credentials::check_response($http_response, '/v3/merchants/{id}/paymentMethods', $this->receiver_id, $this->api_key)) {
+                delete_option('woocommerce_gateway_khipu_payment_methods');
+                return null;
+            }
+
+            $methods = self::decode_payment_methods($http_response);
+            if (null !== $methods) {
                 $response = array();
-                $response['methods'] = $paymentsMethodsResponse;
+                $response['methods'] = $methods;
                 $response['ts'] = time();
                 update_option('woocommerce_gateway_khipu_payment_methods', $response);
             } else {
                 if ( function_exists( 'wc_get_logger' ) ) {
                         wc_get_logger()->error(
-                            sprintf( 'Error en la solicitud a Khipu API: HTTP code %d', $http_code ),
+                            sprintf( 'Error en la solicitud a Khipu API: HTTP code %d', (int) wp_remote_retrieve_response_code( $http_response ) ),
                             array( 'source' => 'khipu' )
                         );
                     }
-                $this->cache_payment_methods_failure($last_good);
+                $this->cache_payment_methods_failure($last_good, $failed_wait);
                 return $last_good;
             }
         }
         return $response['methods'];
     }
 
+    /** Espera máxima entre consultas de medios mientras Khipu siga fallando. */
+    const PAYMENT_METHODS_MAX_WAIT = 900;
+
     /**
-     * Cachea 30 s el fallo de la consulta de medios (misma opción que el éxito)
-     * para no repetir la llamada por cada pasarela ni en cada request. Conserva
-     * el último resultado bueno, si lo hay.
+     * Cachea el fallo de la consulta de medios (misma opción que el éxito) para no
+     * repetir la llamada por cada pasarela ni en cada request. La espera empieza en
+     * 30 s y se duplica con cada fallo seguido, hasta 15 min; un éxito la reinicia.
+     * Conserva el último resultado bueno, si lo hay.
+     *
+     * @param array|null $last_good
+     * @param int        $previous_wait espera que se acaba de cumplir
      */
-    private function cache_payment_methods_failure($last_good = null)
+    private function cache_payment_methods_failure($last_good = null, $previous_wait = 0)
     {
-        update_option('woocommerce_gateway_khipu_payment_methods', array('methods' => $last_good, 'ts' => time()));
+        $wait = $previous_wait > 0 ? min(self::PAYMENT_METHODS_MAX_WAIT, $previous_wait * 2) : 30;
+        update_option('woocommerce_gateway_khipu_payment_methods', array('methods' => $last_good, 'ts' => time(), 'wait' => $wait));
     }
 
     function get_payment_method_icon($id)
@@ -1664,6 +1833,10 @@ abstract class WC_Gateway_khipu_abstract extends WC_Payment_Gateway
      */
     protected function get_or_create_payment($order)
     {
+        // Con la API key rechazada no se consulta ni se crea nada en Khipu.
+        if (WC_Khipu_Credentials::is_api_key_rejected()) {
+            return "<div class='woocommerce-error'>" . esc_html__('Khipu no está disponible en este momento. Elige otro medio de pago.', 'woocommerce-khipu-gateway') . "</div>";
+        }
         $total = (string) $order->get_total();
         $pid   = $order->get_meta(self::META_PAYMENT_ID);
         $url   = $order->get_meta(self::META_PAYMENT_URL);

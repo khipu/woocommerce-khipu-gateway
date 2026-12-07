@@ -10,7 +10,7 @@ define('WC_KHIPU_PLUGIN_FILE', __FILE__);
  * Plugin Name: Khipu for WooCommerce
  * Plugin URI:  https://docs.khipu.com/payment-solutions/instant-payments/khipu-ecommerce#woocommerce
  * Description: Acepte pagos con transferencia procesadas por khipu
- * Version:     4.3.2
+ * Version:     4.3.3
  * Requires PHP: 7.4
  * WC requires at least: 8.5
  * WC tested up to: 11.2
@@ -131,6 +131,7 @@ function woocommerce_gateway_khipu_init()
      * Add the Gateway to WooCommerce
      **/
     require_once dirname( __FILE__ ) . '/includes/class-wc-khipu-methods.php';
+    require_once dirname( __FILE__ ) . '/includes/class-wc-khipu-credentials.php';
     require_once dirname( __FILE__ ) . '/includes/abstract-wc-gateway-khipu.php';
     require_once dirname( __FILE__ ) . '/includes/class-wc-gateway-khipu-simplified-transfer.php';
     require_once dirname( __FILE__ ) . '/includes/class-wc-gateway-khipu-regular-transfer.php';
@@ -154,6 +155,8 @@ function woocommerce_gateway_khipu_init()
     add_action(WC_Gateway_khipu_abstract::STALE_PAYMENT_ACTION, array('WC_Gateway_khipu_abstract', 'run_stale_discard'), 10, 3);
     // Configuración por pasarela de versiones anteriores (llave y API key en texto plano): se borra una vez.
     add_action('admin_init', array('WC_Gateway_khipu_abstract', 'maybe_delete_legacy_settings'));
+    add_action('admin_notices', array('WC_Khipu_Credentials', 'admin_notices'));
+    add_action(WC_Khipu_Credentials::RECHECK_ACTION, array('WC_Gateway_khipu_abstract', 'run_api_key_recheck'));
 
     function woocommerce_gateway_khipu_add_gateways($methods)
     {
