@@ -11,19 +11,19 @@
 7. Copia el Id de cobrador, vuelve a la página de administración de WooCommerce y pégalo en el campo “Id cobrador”.
 8. Repite el paso 7, pero esta vez copiando y pegando la “Llave secreta” y luego presiona “Guardar cambios”.
 9. En la misma sección, crea un nuevo API KEY y repite el paso anterior, copiando y pegando en el formulario de configuración del plugin.
-10. Una vez guardadas las credenciales, en “Medios de pago a mostrar” marca los medios que quieres ofrecer en tu checkout. Cada medio aparece como una opción. Con el interruptor “Modo de pago” eliges entre Embebido (izquierda, por defecto) y Redirección (derecha). El modo Embebido abre Khipu dentro de tu tienda y aplica a la transferencia simplificada y al pago por QR (LigoPay en Perú, NAVE en Argentina); la transferencia normal siempre va por redirección. Si tu cuenta no tiene transferencia simplificada ni pago por QR, el interruptor queda deshabilitado en Redirección. En soles, LigoPay se ofrece hasta 500 soles y la transferencia normal solo sobre 500 soles. Si Khipu habilita un medio nuevo en tu cuenta, aparece en “Medios de pago a mostrar” marcado como «Nuevo» y no se muestra en el checkout hasta que lo marques y guardes.
+10. Guarda los cambios: el plugin trae los medios de pago de tu cuenta a la tabla «Medios de pago», una fila por medio. En cada fila eliges si está activo, el nombre que ve el comprador en el checkout (por defecto «Khipu - {medio}», hasta 60 caracteres), su descripción y, con el interruptor «Embebido», si se paga dentro de tu tienda (izquierda, por defecto) o en el sitio de Khipu (derecha). El modo Embebido aplica a la transferencia simplificada y al pago por QR (LigoPay en Perú, NAVE en Argentina); la transferencia manual siempre va por redirección. En soles, LigoPay se ofrece hasta 500 soles y la transferencia manual solo sobre 500 soles. Si Khipu habilita un medio nuevo en tu cuenta, aparece en la tabla como «Nuevo, sin habilitar» y no se muestra en el checkout hasta que lo actives y guardes. Si un medio deja de estar en tu cuenta, su fila se conserva y no se ofrece hasta que Khipu lo vuelva a habilitar. Al actualizar desde una versión anterior, la tabla se arma sola con la configuración que tenías, así que el checkout queda igual.
 
 ## Medios de pago
 
-Cada medio que tenga tu cuenta Khipu aparece en el checkout como un medio de pago propio, con el nombre `{Título} - {Medio}`. Los medios de pago se ordenan solos: transferencia simplificada primero y transferencia normal al final.
+Cada medio activo de tu cuenta Khipu aparece en el checkout como un medio de pago propio, con el nombre y la descripción de su fila. Los medios de pago se ordenan solos: transferencia simplificada primero y transferencia manual al final.
 
 | País | Moneda | Medios |
 |---|---|---|
-| Chile | CLP | Transferencia simplificada, Transferencia normal |
-| Perú | PEN | Transferencia normal, LigoPay |
-| Argentina | ARS | Transferencia simplificada, Pago por QR (NAVE), Transferencia normal |
+| Chile | CLP | Transferencia simplificada, Transferencia manual |
+| Perú | PEN | Transferencia manual, LigoPay |
+| Argentina | ARS | Transferencia simplificada, Pago por QR (NAVE), Transferencia manual |
 
-Salvo el corte de 500 soles entre LigoPay y la transferencia normal, el plugin no aplica reglas por moneda ni por país: lo que decide es tu cuenta. En PEN y ARS configura 2 decimales en WooCommerce; el panel avisa si están en 0.
+Salvo el corte de 500 soles entre LigoPay y la transferencia manual, el plugin no aplica reglas por moneda ni por país: lo que decide es tu cuenta. En PEN y ARS configura 2 decimales en WooCommerce; el panel avisa si están en 0.
 
 ## Pago y avisos de Khipu
 

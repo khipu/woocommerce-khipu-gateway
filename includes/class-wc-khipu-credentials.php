@@ -30,6 +30,9 @@ class WC_Khipu_Credentials
     /** Firmas de notificación que no coincidieron, seguidas: array('count' => int, 'ts' => int). */
     const SIGNATURE_OPTION = 'woocommerce_khipu_signature_mismatch';
 
+    /** Hora (epoch) de la última consulta a Khipu por una firma que no coincide. */
+    const SIGNATURE_LOOKUP_OPTION = 'woocommerce_khipu_signature_lookup';
+
     /** Firmas seguidas que no coinciden antes de avisar en el admin. */
     const SIGNATURE_THRESHOLD = 3;
 
@@ -49,10 +52,11 @@ class WC_Khipu_Credentials
     const RECHECK_ACTION = 'khipu_recheck_api_key';
 
     /**
-     * Una respuesta de la API de Khipu que dice que la API key no sirve: 401 (sin cuerpo o
-     * con JSON) o 403 sin cuerpo, que es lo que responde la API cuando la key no existe o
-     * expiró (verificado el 2026-12-04). Un 403 con cuerpo es otro motivo (por ejemplo, la
-     * cuenta no puede usar un medio de pago) y no cuenta.
+     * ¿Tienen el código y el cuerpo la forma de un rechazo de la API key? 401 (sin cuerpo o
+     * con JSON), o 403 sin cuerpo o con el cuerpo «Forbidden» (una key mal escrita). Un 403
+     * con otro cuerpo es otro motivo (por ejemplo, la cuenta no puede usar un medio de pago)
+     * y no cuenta. Un rechazo no marca la API key por sí solo: antes se confirma con una
+     * segunda consulta.
      *
      * @param int    $code
      * @param string $body
@@ -63,7 +67,7 @@ class WC_Khipu_Credentials
         $code = (int) $code;
         $body = is_string($body) ? trim($body) : '';
         if (403 === $code) {
-            return '' === $body;
+            return '' === $body || 0 === strcasecmp($body, 'Forbidden');
         }
         if (401 === $code) {
             return '' === $body || '{' === $body[0] || '[' === $body[0];
@@ -301,8 +305,88 @@ class WC_Khipu_Credentials
     }
 
     /**
-     * Una notificación con forma de Khipu llegó con una firma que no coincide con la Llave.
-     * Cuenta como mucho una por minuto, y solo entonces escribe y registra.
+     * Separa la cabecera X-Khipu-Signature («t=…,s=…»). Admite espacios y campos extra, y
+     * toma el primer `t` y el primer `s`.
+     *
+     * @param mixed $header
+     * @return array{t:string,s:string}
+     */
+    public static function signature_parts($header)
+    {
+        $parts = array('t' => '', 's' => '');
+        if (!is_string($header)) {
+            return $parts;
+        }
+        foreach (explode(',', $header) as $part) {
+            $pair = explode('=', $part, 2);
+            if (2 !== count($pair)) {
+                continue;
+            }
+            $key = trim($pair[0]);
+            if (isset($parts[$key]) && '' === $parts[$key]) {
+                $parts[$key] = trim($pair[1]);
+            }
+        }
+        return $parts;
+    }
+
+    /**
+     * ¿Se podría contar ahora una firma que no coincide? No, si en el último minuto ya se
+     * contó una o se consultó a Khipu por una. Se pregunta antes de mirar la notificación.
+     *
+     * @return bool
+     */
+    public static function can_count_signature_mismatch()
+    {
+        $value = get_option(self::SIGNATURE_OPTION, array());
+        $now = time();
+        $counted = is_array($value) && isset($value['ts']) ? (int) $value['ts'] : 0;
+        $lookup = (int) get_option(self::SIGNATURE_LOOKUP_OPTION, 0);
+        // Una hora de consulta en el futuro (reloj corregido) no bloquea.
+        return !($counted > 0 && ($now - $counted) < self::SIGNATURE_MIN_INTERVAL)
+            && !($lookup > 0 && $lookup <= $now && ($now - $lookup) < self::SIGNATURE_MIN_INTERVAL);
+    }
+
+    /**
+     * Toma el turno para consultar a Khipu por una firma que no coincide: como mucho uno por
+     * minuto, también entre peticiones simultáneas. La hora queda en una fila propia que se
+     * cambia con un UPDATE condicionado; el turno es de la petición que cambia la fila. Se
+     * toma antes de consultar, haya o no una firma que contar después. Una hora guardada
+     * en el futuro (reloj corregido) no bloquea el turno.
+     *
+     * @return bool true si se puede consultar ahora
+     */
+    public static function claim_signature_lookup()
+    {
+        global $wpdb;
+        if (!isset($wpdb) || !is_object($wpdb)) {
+            return false;
+        }
+        $value = get_option(self::SIGNATURE_OPTION, array());
+        $counted = is_array($value) && isset($value['ts']) ? (int) $value['ts'] : 0;
+        $now = time();
+        if ($counted > 0 && ($now - $counted) < self::SIGNATURE_MIN_INTERVAL) {
+            return false;
+        }
+        $wpdb->query($wpdb->prepare(
+            "INSERT IGNORE INTO {$wpdb->options} (option_name, option_value, autoload) VALUES (%s, '0', 'no')",
+            self::SIGNATURE_LOOKUP_OPTION
+        ));
+        $changed = $wpdb->query($wpdb->prepare(
+            "UPDATE {$wpdb->options} SET option_value = %s WHERE option_name = %s AND (CAST(option_value AS UNSIGNED) <= %d OR CAST(option_value AS UNSIGNED) > %d)",
+            (string) $now,
+            self::SIGNATURE_LOOKUP_OPTION,
+            $now - self::SIGNATURE_MIN_INTERVAL,
+            $now
+        ));
+        wp_cache_delete('notoptions', 'options');
+        wp_cache_delete(self::SIGNATURE_LOOKUP_OPTION, 'options');
+        return 1 === (int) $changed;
+    }
+
+    /**
+     * La notificación de un pago de la tienda llegó con una firma que no coincide con la
+     * Llave. Cuenta como mucho una por minuto, y solo entonces escribe y registra.
      */
     public static function record_signature_mismatch()
     {
@@ -370,7 +454,7 @@ class WC_Khipu_Credentials
         header($protocol . ' ' . (int) $code, true, (int) $code);
     }
 
-    /** URL del panel de Khipu (la fila visible es la de transferencia normal). */
+    /** URL del panel de Khipu (la fila visible es la de transferencia manual). */
     public static function settings_url()
     {
         return admin_url('admin.php?page=wc-settings&tab=checkout&section=' . WC_Gateway_khipu_regular_transfer::ID);

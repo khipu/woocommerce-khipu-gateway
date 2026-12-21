@@ -3,11 +3,15 @@
  * Sirve para checkout clasico y Blocks: ambos llegan aqui via process_payment().
  * Vale igual para transferencia simplificada, LigoPay y NAVE: el cobro ya viene
  * creado con su medio, asi que Khipu Web abre directo los bancos o el QR. La
- * transferencia normal no llega aqui: siempre redirige.
+ * transferencia manual no llega aqui: siempre redirige.
  *
  * OK / WARNING / CONTINUE -> pagina de pedido recibido (el webhook firmado decide el estado).
  * ERROR / abandono        -> muestra el motivo, cancela el cobro en Khipu en segundo plano (AJAX) y
  *                            ofrece volver al carrito; no navega sola para dar tiempo de leer el error.
+ *
+ * skipExitPage: Khipu Web no muestra su pagina de salida: cierra el modal y llama al callback.
+ * Con la pagina de salida, su boton "Finalizar y volver" llegaba al cobro que la cancelacion ya
+ * habia borrado y dejaba al comprador en khipu.com ("Solicitud de cobro eliminada").
  * KWS no carga            -> redireccion de respaldo al sitio de Khipu (direccion del medio).
  *
  * Khipu Web puede llamar al callback mas de una vez por la misma operacion (se vio dos
@@ -120,7 +124,7 @@
                 mountElement: root,
                 modal: true,
                 modalOptions: { maxWidth: 450, maxHeight: 860 },
-                options: { style: { primaryColor: '#8347AD' }, skipExitPage: false }
+                options: { style: { primaryColor: '#8347AD' }, skipExitPage: true }
             });
         } catch (e) {
             if (window.console) { console.error('Khipu KWS', e); }

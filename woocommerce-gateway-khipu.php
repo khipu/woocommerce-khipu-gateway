@@ -10,7 +10,7 @@ define('WC_KHIPU_PLUGIN_FILE', __FILE__);
  * Plugin Name: Khipu for WooCommerce
  * Plugin URI:  https://docs.khipu.com/payment-solutions/instant-payments/khipu-ecommerce#woocommerce
  * Description: Acepte pagos con transferencia procesadas por khipu
- * Version:     4.3.3
+ * Version:     4.3.4
  * Requires PHP: 7.4
  * WC requires at least: 8.5
  * WC tested up to: 11.2
@@ -74,10 +74,31 @@ foreach (array('khipusimplifiedtransfer', 'khipuregulartransfer', 'khipuligopay'
                 $settings[$field] = $stored[$field];
             }
         }
+        // La tabla de medios se edita solo en el panel de Khipu: por REST se conserva la guardada.
+        if (is_array($stored) && isset($stored['methods_table']) && is_array($stored['methods_table'])) {
+            $settings['methods_table'] = $stored['methods_table'];
+        } else {
+            unset($settings['methods_table']);
+        }
         return $settings;
     });
 }
 unset($woocommerce_gateway_khipu_rest_id);
+
+/**
+ * La tabla de medios no se recibe por REST (se edita en el panel de Khipu): se quita de la
+ * petición antes de que el controlador de pasarelas la valide como si fuera un texto.
+ */
+add_filter('rest_request_before_callbacks', function ($response, $handler, $request) {
+    if ($request instanceof WP_REST_Request && preg_match('#/payment_gateways/khipu[a-z]+$#', (string) $request->get_route())) {
+        $settings = $request->get_param('settings');
+        if (is_array($settings) && array_key_exists('methods_table', $settings)) {
+            unset($settings['methods_table']);
+            $request->set_param('settings', $settings);
+        }
+    }
+    return $response;
+}, 10, 3);
 
 add_filter('woocommerce_rest_api_option_permissions', function ($permissions) {
     if (!is_array($permissions)) {
@@ -131,6 +152,7 @@ function woocommerce_gateway_khipu_init()
      * Add the Gateway to WooCommerce
      **/
     require_once dirname( __FILE__ ) . '/includes/class-wc-khipu-methods.php';
+    require_once dirname( __FILE__ ) . '/includes/class-wc-khipu-methods-table.php';
     require_once dirname( __FILE__ ) . '/includes/class-wc-khipu-credentials.php';
     require_once dirname( __FILE__ ) . '/includes/abstract-wc-gateway-khipu.php';
     require_once dirname( __FILE__ ) . '/includes/class-wc-gateway-khipu-simplified-transfer.php';
@@ -145,7 +167,11 @@ function woocommerce_gateway_khipu_init()
     // Pago embebido (simplificada, LigoPay, NAVE): cancelación (solo ERROR o abandono del SDK) y aviso en el carrito.
     add_action('wp_ajax_' . WC_Gateway_khipu_abstract::AJAX_CANCEL_ACTION, array('WC_Gateway_khipu_abstract', 'ajax_cancel'));
     add_action('wp_ajax_nopriv_' . WC_Gateway_khipu_abstract::AJAX_CANCEL_ACTION, array('WC_Gateway_khipu_abstract', 'ajax_cancel'));
+    // cancel_url de los cobros: el comprador vuelve desde Khipu sin pagar.
+    add_action('woocommerce_api_' . WC_Gateway_khipu_abstract::CANCEL_RETURN_API, array('WC_Gateway_khipu_abstract', 'handle_cancel_return'));
     add_action('wp_loaded', array('WC_Gateway_khipu_abstract', 'maybe_show_cancel_notice'));
+    // Tamaño y posición de los íconos de Khipu en el checkout.
+    add_action('wp_enqueue_scripts', array('WC_Gateway_khipu_abstract', 'enqueue_checkout_styles'));
     add_filter('wc_get_template', array('WC_Gateway_khipu_abstract', 'filter_receipt_template'), 10, 3);
     // Un pedido de Khipu que se cancela (retención de stock o a mano) no deja su cobro pagable.
     // Se encola en segundo plano (prioridad 20: después de que WooCommerce libere el stock).
@@ -189,7 +215,7 @@ function woocommerce_gateway_khipu_init()
                 unset($registry->payment_gateways[$key]);
             } elseif (WC_Gateway_khipu_regular_transfer::ID === $gateway->id) {
                 // La fila que queda en el listado representa a todo Khipu: lleva el logo
-                // de Khipu y no la imagen de "Transferencia normal" (que sigue siendo la
+                // de Khipu y no la imagen de "Transferencia manual" (que sigue siendo la
                 // del checkout, porque este cambio solo vive en este request del admin).
                 $gateway->icon = plugins_url('assets/img/khipu-logo.png', WC_KHIPU_PLUGIN_FILE);
             }
@@ -201,7 +227,7 @@ function woocommerce_gateway_khipu_init()
     /**
      * Orden de las filas de Khipu: transferencia simplificada primero, transferencia
      * normal al final, el resto (QR, LigoPay) en medio, y las cuatro contiguas en la
-     * posición de la pasarela anfitriona (transferencia normal), que es la única fila
+     * posición de la pasarela anfitriona (transferencia manual), que es la única fila
      * que el comercio ve y puede arrastrar en Ajustes → Pagos.
      *
      * No basta con el orden de registro: WooCommerce ordena por la opción

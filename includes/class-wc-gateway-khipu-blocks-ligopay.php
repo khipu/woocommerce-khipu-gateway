@@ -36,8 +36,8 @@ class WC_Gateway_khipu_blocks_ligopay extends \Automattic\WooCommerce\Blocks\Pay
 
     public function get_payment_method_data() {
         return [
-            'title'       => WC_Khipu_Methods::compose_title( $this->get_setting( 'title', 'Khipu' ), WC_Gateway_khipu_ligopay::METHOD_ID ),
-            'description' => $this->get_setting( 'description', 'Paga con tu banco' ),
+            'title'       => WC_Gateway_khipu_abstract::blocks_title( WC_Gateway_khipu_ligopay::ID ),
+            'description' => WC_Gateway_khipu_abstract::blocks_description( WC_Gateway_khipu_ligopay::ID ),
             'icon'        => WC_Gateway_khipu_abstract::blocks_icon( WC_Gateway_khipu_ligopay::ID ),
             'supports'    => [ 'products' ],
             // Rango de montos (PEN): el JS oculta la fila fuera de él.
