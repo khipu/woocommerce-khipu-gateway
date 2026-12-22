@@ -298,25 +298,6 @@ abstract class WC_Gateway_khipu_abstract extends WC_Payment_Gateway
     }
 
     /**
-     * Valores por defecto de los campos del panel que guardan un valor (sin la tabla de medios,
-     * que se arma aparte).
-     *
-     * @return array
-     */
-    private function default_settings()
-    {
-        $defaults = array();
-        foreach ($this->get_form_fields() as $key => $field) {
-            $type = isset($field['type']) ? $field['type'] : 'text';
-            if (self::TABLE_KEY === $key || in_array($type, array('title', 'khipu_wallet'), true)) {
-                continue;
-            }
-            $defaults[$key] = isset($field['default']) ? $field['default'] : '';
-        }
-        return $defaults;
-    }
-
-    /**
      * La tabla guardada si es del cobrador configurado, sin consultar a Khipu; si no, null.
      *
      * @return array|null
@@ -1668,7 +1649,8 @@ abstract class WC_Gateway_khipu_abstract extends WC_Payment_Gateway
             'timeout' => 10,
         ));
         $check = null;
-        if ($this->confirm_api_key_rejection($response, '/v3/merchants/{id}/paymentMethods', $check)) {
+        // Al guardar el panel la marca es inmediata: quien guarda ve el aviso y puede corregir.
+        if ($this->confirm_api_key_rejection($response, '/v3/merchants/{id}/paymentMethods', $check, true)) {
             if (class_exists('WC_Admin_Settings')) {
                 WC_Admin_Settings::add_error(__('La API de Khipu rechazó la API key. Revisa que sea una API key vigente de tu cuenta de Khipu: mientras tanto, Khipu no aparece en el checkout.', 'woocommerce-khipu-gateway'));
             }
@@ -1694,16 +1676,20 @@ abstract class WC_Gateway_khipu_abstract extends WC_Payment_Gateway
 
     /**
      * Una respuesta que rechaza la API key no la marca sola: se repite una consulta de medios
-     * y la marca queda solo si esa consulta también la rechaza. Si la acepta o no se puede
-     * hacer, no hay marca y la respuesta original sigue su manejo de error habitual. Con las
-     * credenciales ya marcadas no se consulta de nuevo.
+     * y, si la acepta o no se puede hacer, no hay marca y la respuesta original sigue su
+     * manejo de error habitual. Si esa consulta también la rechaza, al guardar el panel
+     * ($immediate) la marca queda en el momento; en el resto de los casos el rechazo se anota
+     * y la marca queda con otro rechazo al menos un minuto después (ver
+     * WC_Khipu_Credentials::note_rejection()). Con las credenciales ya marcadas no se consulta
+     * de nuevo.
      *
-     * @param array|WP_Error      $response respuesta de la llamada original
-     * @param string              $endpoint ruta de la llamada original (para el aviso y el log)
-     * @param array|WP_Error|null $check    respuesta de la consulta de confirmación, si se hizo
+     * @param array|WP_Error      $response  respuesta de la llamada original
+     * @param string              $endpoint  ruta de la llamada original (para el aviso y el log)
+     * @param array|WP_Error|null $check     respuesta de la consulta de confirmación, si se hizo
+     * @param bool                $immediate true al guardar el panel
      * @return bool true si la API key quedó marcada como rechazada
      */
-    private function confirm_api_key_rejection($response, $endpoint, &$check = null)
+    private function confirm_api_key_rejection($response, $endpoint, &$check = null, $immediate = false)
     {
         $check = null;
         if (!WC_Khipu_Credentials::response_rejects_api_key($response)) {
@@ -1718,21 +1704,36 @@ abstract class WC_Gateway_khipu_abstract extends WC_Payment_Gateway
                 if (function_exists('wc_get_logger')) {
                     wc_get_logger()->warning(sprintf('Khipu: la API respondió HTTP %d en %s, pero la consulta de confirmación no fue un rechazo de la API key; Khipu se sigue ofreciendo.', (int) wp_remote_retrieve_response_code($response), $endpoint), array('source' => 'khipu'));
                 }
+                if (null !== self::decode_payment_methods($check)) {
+                    // La API aceptó la API key: un primer rechazo anotado deja de contar.
+                    WC_Khipu_Credentials::clear_pending_rejection();
+                }
                 return false;
             }
         }
-        return WC_Khipu_Credentials::check_response($response, $endpoint, $this->receiver_id, $this->api_key);
+        if ($immediate) {
+            return WC_Khipu_Credentials::check_response($response, $endpoint, $this->receiver_id, $this->api_key);
+        }
+        return WC_Khipu_Credentials::note_rejection(
+            (int) wp_remote_retrieve_response_code($response),
+            $endpoint,
+            WC_Khipu_Credentials::fingerprint($this->receiver_id, $this->api_key)
+        );
     }
 
     /**
      * Acción en segundo plano (WC_Khipu_Credentials::RECHECK_ACTION): vuelve a probar la API
-     * key rechazada con una consulta de medios. Si la API la acepta, Khipu vuelve a
-     * ofrecerse; si no, se prueba de nuevo en una hora. La primera prueba corre a los
-     * 5 minutos de la marca.
+     * key con una consulta de medios, cuando está marcada como rechazada o cuando hay un
+     * primer rechazo anotado. Si la API la acepta, Khipu vuelve a ofrecerse (o se sigue
+     * ofreciendo) y lo anotado se borra. Si la rechaza, un primer rechazo de hace al menos un
+     * minuto pasa a ser la marca. Una API key marcada se prueba cada 5 minutos durante la
+     * primera hora y después cada hora.
      */
     public static function run_api_key_recheck()
     {
-        if (!WC_Khipu_Credentials::is_api_key_rejected()) {
+        $rejection = WC_Khipu_Credentials::api_key_rejection();
+        $pending = null === $rejection ? WC_Khipu_Credentials::pending_rejection() : null;
+        if (null === $rejection && null === $pending) {
             return;
         }
         $settings = get_option(self::SETTINGS_OPTION, array());
@@ -1746,7 +1747,14 @@ abstract class WC_Gateway_khipu_abstract extends WC_Payment_Gateway
             'headers' => self::build_api_headers($api_key),
             'timeout' => 10,
         ));
-        if (!WC_Khipu_Credentials::check_response($response, '/v3/merchants/{id}/paymentMethods', $receiver_id, $api_key)) {
+        if (WC_Khipu_Credentials::response_rejects_api_key($response)) {
+            // Con la marca se renueva; con un primer rechazo anotado, queda la marca si ya pasó el minuto.
+            WC_Khipu_Credentials::note_rejection(
+                (int) wp_remote_retrieve_response_code($response),
+                '/v3/merchants/{id}/paymentMethods',
+                WC_Khipu_Credentials::fingerprint($receiver_id, $api_key)
+            );
+        } else {
             $methods = self::decode_payment_methods($response);
             if (null !== $methods) {
                 WC_Khipu_Credentials::clear_api_key_rejection();
@@ -1754,8 +1762,13 @@ abstract class WC_Gateway_khipu_abstract extends WC_Payment_Gateway
                 return;
             }
         }
-        // Rechazo o error pasajero: la próxima prueba queda agendada.
-        WC_Khipu_Credentials::schedule_recheck();
+        // Rechazo o error pasajero: la próxima prueba queda agendada (no se agenda otra si ya hay una).
+        $rejection = WC_Khipu_Credentials::api_key_rejection();
+        if (null !== $rejection) {
+            WC_Khipu_Credentials::schedule_recheck(WC_Khipu_Credentials::recheck_delay(isset($rejection['ts']) ? (int) $rejection['ts'] : 0));
+        } elseif (null !== WC_Khipu_Credentials::pending_rejection()) {
+            WC_Khipu_Credentials::schedule_recheck(WC_Khipu_Credentials::PENDING_MIN_INTERVAL);
+        }
     }
 
     /** URL de la consulta de medios de pago de la cuenta. */
@@ -1792,7 +1805,7 @@ abstract class WC_Gateway_khipu_abstract extends WC_Payment_Gateway
             return null;
         }
         // La API rechazó la API key: no hay medios ni se consulta desde aquí. La vuelve a probar
-        // run_api_key_recheck() (a los 5 minutos y después cada hora), y el panel al guardar.
+        // run_api_key_recheck() (cada 5 minutos la primera hora y después cada hora), y el panel al guardar.
         if (WC_Khipu_Credentials::is_api_key_rejected()) {
             return null;
         }
@@ -1830,12 +1843,14 @@ abstract class WC_Gateway_khipu_abstract extends WC_Payment_Gateway
                 return null;
             }
             if (null !== $check && !is_wp_error($check)) {
-                // La consulta de confirmación no fue un rechazo: vale su respuesta.
+                // Sin marca, vale la respuesta de la consulta de confirmación.
                 $http_response = $check;
             }
 
             $methods = self::decode_payment_methods($http_response);
             if (null !== $methods) {
+                // La API aceptó la API key: un primer rechazo anotado deja de contar.
+                WC_Khipu_Credentials::clear_pending_rejection();
                 $response = array();
                 $response['methods'] = $methods;
                 $response['ts'] = time();
@@ -1847,7 +1862,10 @@ abstract class WC_Gateway_khipu_abstract extends WC_Payment_Gateway
                             array( 'source' => 'khipu' )
                         );
                     }
-                $this->cache_payment_methods_failure($last_good, $failed_wait);
+                // Con un primer rechazo de la API key anotado, la consulta siguiente no espera más
+                // que el tiempo que debe pasar entre ese rechazo y el que deja la marca.
+                $max_wait = null !== WC_Khipu_Credentials::pending_rejection() ? WC_Khipu_Credentials::PENDING_MIN_INTERVAL : self::PAYMENT_METHODS_MAX_WAIT;
+                $this->cache_payment_methods_failure($last_good, $failed_wait, $max_wait);
                 return $last_good;
             }
         }
@@ -1865,10 +1883,11 @@ abstract class WC_Gateway_khipu_abstract extends WC_Payment_Gateway
      *
      * @param array|null $last_good
      * @param int        $previous_wait espera que se acaba de cumplir
+     * @param int        $max_wait      tope de la espera
      */
-    private function cache_payment_methods_failure($last_good = null, $previous_wait = 0)
+    private function cache_payment_methods_failure($last_good = null, $previous_wait = 0, $max_wait = self::PAYMENT_METHODS_MAX_WAIT)
     {
-        $wait = $previous_wait > 0 ? min(self::PAYMENT_METHODS_MAX_WAIT, $previous_wait * 2) : 30;
+        $wait = min((int) $max_wait, $previous_wait > 0 ? $previous_wait * 2 : 30);
         update_option('woocommerce_gateway_khipu_payment_methods', array('methods' => $last_good, 'ts' => time(), 'wait' => $wait));
     }
 
