@@ -5,10 +5,12 @@ if ( ! defined( 'ABSPATH' ) ) { exit; }
  * Estado de las credenciales de Khipu en la tienda.
  *
  * - API key rechazada: cuando la API de Khipu dice que la API key no sirve, Khipu se deja
- *   de ofrecer y se avisa en el admin. La marca vale solo para las credenciales con las que
- *   se hizo la llamada: si cambian (por el panel o por otra vía) deja de contar. Se vuelve
- *   a probar sola en segundo plano (a los 5 minutos y después cada hora) y al guardar el
- *   panel.
+ *   de ofrecer y se avisa en el admin. Fuera del panel, la marca queda con dos rechazos
+ *   separados por al menos un minuto: el primero solo se anota y se vuelve a consultar.
+ *   Al guardar el panel la marca es inmediata. La marca vale solo para las credenciales
+ *   con las que se hizo la llamada: si cambian (por el panel o por otra vía) deja de
+ *   contar. Se vuelve a probar sola en segundo plano (cada 5 minutos durante la primera
+ *   hora y después cada hora) y al guardar el panel.
  * - Llave (secret) desactualizada: cuando varias notificaciones seguidas llegan con una
  *   firma que no coincide, se avisa en el admin. Khipu sigue disponible.
  *
@@ -30,6 +32,9 @@ class WC_Khipu_Credentials
     /** Firmas de notificación que no coincidieron, seguidas: array('count' => int, 'ts' => int). */
     const SIGNATURE_OPTION = 'woocommerce_khipu_signature_mismatch';
 
+    /** Hora (epoch) de la última consulta a Khipu por una firma que no coincide. */
+    const SIGNATURE_LOOKUP_OPTION = 'woocommerce_khipu_signature_lookup';
+
     /** Firmas seguidas que no coinciden antes de avisar en el admin. */
     const SIGNATURE_THRESHOLD = 3;
 
@@ -39,20 +44,36 @@ class WC_Khipu_Credentials
     /** Sin firmas nuevas que no coincidan durante este tiempo, el aviso deja de mostrarse. */
     const SIGNATURE_WARNING_TTL = 604800; // 7 días
 
-    /** Cada cuánto se vuelve a probar sola una API key rechazada. */
+    /**
+     * Primer rechazo de la API key, todavía sin marca: array(
+     *   'ts' => int, 'code' => int, 'endpoint' => string, 'fp' => string).
+     */
+    const API_KEY_PENDING_OPTION = 'woocommerce_khipu_api_key_pending';
+
+    /** Segundos mínimos entre el primer rechazo y el que deja la marca. */
+    const PENDING_MIN_INTERVAL = 60;
+
+    /** Un primer rechazo sin un segundo durante este tiempo deja de contar. */
+    const PENDING_TTL = 900;
+
+    /** Cada cuánto se vuelve a probar sola una API key rechazada, pasada la primera hora. */
     const RECHECK_INTERVAL = 3600;
 
-    /** Cuánto después de marcarla se prueba por primera vez. */
+    /** Cada cuánto se prueba durante la primera hora de la marca. */
     const RECHECK_FIRST_INTERVAL = 300;
+
+    /** Tiempo desde la marca en que la prueba se repite cada RECHECK_FIRST_INTERVAL. */
+    const RECHECK_FAST_WINDOW = 3600;
 
     /** Acción en segundo plano (Action Scheduler) que vuelve a probar la API key rechazada. */
     const RECHECK_ACTION = 'khipu_recheck_api_key';
 
     /**
-     * Una respuesta de la API de Khipu que dice que la API key no sirve: 401 (sin cuerpo o
-     * con JSON) o 403 sin cuerpo, que es lo que responde la API cuando la key no existe o
-     * expiró (verificado el 2026-12-04). Un 403 con cuerpo es otro motivo (por ejemplo, la
-     * cuenta no puede usar un medio de pago) y no cuenta.
+     * ¿Tienen el código y el cuerpo la forma de un rechazo de la API key? 401 (sin cuerpo o
+     * con JSON), o 403 sin cuerpo o con el cuerpo «Forbidden» (una key mal escrita). Un 403
+     * con otro cuerpo es otro motivo (por ejemplo, la cuenta no puede usar un medio de pago)
+     * y no cuenta. Un rechazo no marca la API key por sí solo: antes se confirma con una
+     * segunda consulta y, fuera del panel, con otra al menos un minuto después.
      *
      * @param int    $code
      * @param string $body
@@ -63,7 +84,7 @@ class WC_Khipu_Credentials
         $code = (int) $code;
         $body = is_string($body) ? trim($body) : '';
         if (403 === $code) {
-            return '' === $body;
+            return '' === $body || 0 === strcasecmp($body, 'Forbidden');
         }
         if (401 === $code) {
             return '' === $body || '{' === $body[0] || '[' === $body[0];
@@ -155,6 +176,95 @@ class WC_Khipu_Credentials
     }
 
     /**
+     * El primer rechazo vigente de las credenciales guardadas, todavía sin marca. Uno de
+     * otras credenciales o de hace más de PENDING_TTL se borra.
+     *
+     * @return array|null
+     */
+    public static function pending_rejection()
+    {
+        $value = get_option(self::API_KEY_PENDING_OPTION, null);
+        if (!is_array($value)) {
+            return null;
+        }
+        $age = time() - (isset($value['ts']) ? (int) $value['ts'] : 0);
+        if (empty($value['fp']) || !hash_equals((string) $value['fp'], self::current_fingerprint()) || $age < 0 || $age > self::PENDING_TTL) {
+            self::clear_pending_rejection();
+            return null;
+        }
+        return $value;
+    }
+
+    /** Borra el primer rechazo anotado y, si no hay marca, la prueba que tenía agendada. */
+    public static function clear_pending_rejection()
+    {
+        if (false === get_option(self::API_KEY_PENDING_OPTION, false)) {
+            return;
+        }
+        delete_option(self::API_KEY_PENDING_OPTION);
+        if (false === get_option(self::API_KEY_OPTION, false)) {
+            self::unschedule_recheck();
+        }
+    }
+
+    /**
+     * Anota un rechazo de la API key hecho con estas credenciales. El primero no deja la
+     * marca: queda anotado y se agenda una consulta para PENDING_MIN_INTERVAL después. La
+     * marca queda con un rechazo que llega al menos PENDING_MIN_INTERVAL después del
+     * primero, o si las credenciales ya estaban marcadas.
+     *
+     * @param int    $code
+     * @param string $endpoint
+     * @param string $fp huella de las credenciales con las que se hizo la llamada
+     * @return bool true si la API key quedó marcada como rechazada
+     */
+    public static function note_rejection($code, $endpoint, $fp)
+    {
+        if (!hash_equals(self::current_fingerprint(), (string) $fp)) {
+            return false;
+        }
+        if (self::is_api_key_rejected()) {
+            self::mark_api_key_rejected($code, $endpoint, $fp);
+            return true;
+        }
+        $pending = self::pending_rejection();
+        if (null === $pending) {
+            update_option(self::API_KEY_PENDING_OPTION, array(
+                'ts'       => time(),
+                'code'     => (int) $code,
+                'endpoint' => (string) $endpoint,
+                'fp'       => (string) $fp,
+            ), false);
+            if (function_exists('wc_get_logger')) {
+                wc_get_logger()->warning(
+                    sprintf('Khipu: la API respondió HTTP %d en %s; Khipu se sigue ofreciendo y la API key se vuelve a consultar en un minuto.', (int) $code, $endpoint),
+                    array('source' => 'khipu')
+                );
+            }
+            self::schedule_recheck(self::PENDING_MIN_INTERVAL);
+            return false;
+        }
+        if (time() - (int) $pending['ts'] < self::PENDING_MIN_INTERVAL) {
+            return false;
+        }
+        self::mark_api_key_rejected($code, $endpoint, $fp);
+        return self::is_api_key_rejected();
+    }
+
+    /**
+     * Segundos hasta la próxima prueba de una API key marcada: RECHECK_FIRST_INTERVAL
+     * durante la primera hora de la marca y después RECHECK_INTERVAL.
+     *
+     * @param int $since hora (epoch) del primer rechazo de la marca
+     * @return int
+     */
+    public static function recheck_delay($since)
+    {
+        $since = (int) $since;
+        return ($since > 0 && (time() - $since) < self::RECHECK_FAST_WINDOW) ? self::RECHECK_FIRST_INTERVAL : self::RECHECK_INTERVAL;
+    }
+
+    /**
      * @param int    $code
      * @param string $endpoint
      * @param string $fp huella de las credenciales rechazadas
@@ -168,8 +278,13 @@ class WC_Khipu_Credentials
         $now = time();
         $previous = get_option(self::API_KEY_OPTION, null);
         $same = is_array($previous) && isset($previous['fp']) && $previous['fp'] === $fp;
+        $since = $same && !empty($previous['ts']) ? (int) $previous['ts'] : $now;
+        // Con la marca, el primer rechazo anotado ya no hace falta.
+        if (false !== get_option(self::API_KEY_PENDING_OPTION, false)) {
+            delete_option(self::API_KEY_PENDING_OPTION);
+        }
         update_option(self::API_KEY_OPTION, array(
-            'ts'         => $same && !empty($previous['ts']) ? (int) $previous['ts'] : $now,
+            'ts'         => $since,
             'last_ts'    => $now,
             'code'       => (int) $code,
             'endpoint'   => (string) $endpoint,
@@ -189,11 +304,12 @@ class WC_Khipu_Credentials
         if (self::claim_mail($fp)) {
             self::mail_api_key_rejected((int) $code);
         }
-        // La primera prueba de una marca nueva es a los 5 minutos; las siguientes, cada hora.
+        // Una marca nueva descarta la prueba que hubiera agendada. Un rechazo más de las mismas
+        // credenciales no corre la que ya está agendada.
         if (!$same) {
             self::unschedule_recheck();
         }
-        self::schedule_recheck($same ? self::RECHECK_INTERVAL : self::RECHECK_FIRST_INTERVAL);
+        self::schedule_recheck(self::recheck_delay($since));
     }
 
     public static function clear_api_key_rejection()
@@ -202,10 +318,14 @@ class WC_Khipu_Credentials
         if ($had) {
             delete_option(self::API_KEY_OPTION);
         }
+        $had_pending = false !== get_option(self::API_KEY_PENDING_OPTION, false);
+        if ($had_pending) {
+            delete_option(self::API_KEY_PENDING_OPTION);
+        }
         if (false !== get_option(self::API_KEY_MAIL_OPTION, false)) {
             delete_option(self::API_KEY_MAIL_OPTION);
         }
-        if ($had) {
+        if ($had || $had_pending) {
             self::unschedule_recheck();
         }
         if ($had && function_exists('wc_get_logger')) {
@@ -226,8 +346,9 @@ class WC_Khipu_Credentials
     }
 
     /**
-     * Agenda la próxima prueba de la API key rechazada, si no hay una pendiente. Sin
-     * Action Scheduler no se agenda nada: la API key se vuelve a probar al guardar el panel.
+     * Agenda la próxima prueba de la API key, si no hay una pendiente. Sin Action Scheduler
+     * no se agenda nada: una API key rechazada se vuelve a probar al guardar el panel, y un
+     * primer rechazo, con la siguiente consulta del checkout.
      *
      * @param int $delay segundos hasta la prueba
      */
@@ -301,8 +422,88 @@ class WC_Khipu_Credentials
     }
 
     /**
-     * Una notificación con forma de Khipu llegó con una firma que no coincide con la Llave.
-     * Cuenta como mucho una por minuto, y solo entonces escribe y registra.
+     * Separa la cabecera X-Khipu-Signature («t=…,s=…»). Admite espacios y campos extra, y
+     * toma el primer `t` y el primer `s`.
+     *
+     * @param mixed $header
+     * @return array{t:string,s:string}
+     */
+    public static function signature_parts($header)
+    {
+        $parts = array('t' => '', 's' => '');
+        if (!is_string($header)) {
+            return $parts;
+        }
+        foreach (explode(',', $header) as $part) {
+            $pair = explode('=', $part, 2);
+            if (2 !== count($pair)) {
+                continue;
+            }
+            $key = trim($pair[0]);
+            if (isset($parts[$key]) && '' === $parts[$key]) {
+                $parts[$key] = trim($pair[1]);
+            }
+        }
+        return $parts;
+    }
+
+    /**
+     * ¿Se podría contar ahora una firma que no coincide? No, si en el último minuto ya se
+     * contó una o se consultó a Khipu por una. Se pregunta antes de mirar la notificación.
+     *
+     * @return bool
+     */
+    public static function can_count_signature_mismatch()
+    {
+        $value = get_option(self::SIGNATURE_OPTION, array());
+        $now = time();
+        $counted = is_array($value) && isset($value['ts']) ? (int) $value['ts'] : 0;
+        $lookup = (int) get_option(self::SIGNATURE_LOOKUP_OPTION, 0);
+        // Una hora de consulta en el futuro (reloj corregido) no bloquea.
+        return !($counted > 0 && ($now - $counted) < self::SIGNATURE_MIN_INTERVAL)
+            && !($lookup > 0 && $lookup <= $now && ($now - $lookup) < self::SIGNATURE_MIN_INTERVAL);
+    }
+
+    /**
+     * Toma el turno para consultar a Khipu por una firma que no coincide: como mucho uno por
+     * minuto, también entre peticiones simultáneas. La hora queda en una fila propia que se
+     * cambia con un UPDATE condicionado; el turno es de la petición que cambia la fila. Se
+     * toma antes de consultar, haya o no una firma que contar después. Una hora guardada
+     * en el futuro (reloj corregido) no bloquea el turno.
+     *
+     * @return bool true si se puede consultar ahora
+     */
+    public static function claim_signature_lookup()
+    {
+        global $wpdb;
+        if (!isset($wpdb) || !is_object($wpdb)) {
+            return false;
+        }
+        $value = get_option(self::SIGNATURE_OPTION, array());
+        $counted = is_array($value) && isset($value['ts']) ? (int) $value['ts'] : 0;
+        $now = time();
+        if ($counted > 0 && ($now - $counted) < self::SIGNATURE_MIN_INTERVAL) {
+            return false;
+        }
+        $wpdb->query($wpdb->prepare(
+            "INSERT IGNORE INTO {$wpdb->options} (option_name, option_value, autoload) VALUES (%s, '0', 'no')",
+            self::SIGNATURE_LOOKUP_OPTION
+        ));
+        $changed = $wpdb->query($wpdb->prepare(
+            "UPDATE {$wpdb->options} SET option_value = %s WHERE option_name = %s AND (CAST(option_value AS UNSIGNED) <= %d OR CAST(option_value AS UNSIGNED) > %d)",
+            (string) $now,
+            self::SIGNATURE_LOOKUP_OPTION,
+            $now - self::SIGNATURE_MIN_INTERVAL,
+            $now
+        ));
+        wp_cache_delete('notoptions', 'options');
+        wp_cache_delete(self::SIGNATURE_LOOKUP_OPTION, 'options');
+        return 1 === (int) $changed;
+    }
+
+    /**
+     * La notificación de un pago de la tienda llegó con una firma que no coincide con la
+     * Llave. Cuenta como mucho una por minuto, y solo entonces escribe y registra.
      */
     public static function record_signature_mismatch()
     {
@@ -370,7 +571,7 @@ class WC_Khipu_Credentials
         header($protocol . ' ' . (int) $code, true, (int) $code);
     }
 
-    /** URL del panel de Khipu (la fila visible es la de transferencia normal). */
+    /** URL del panel de Khipu (la fila visible es la de transferencia manual). */
     public static function settings_url()
     {
         return admin_url('admin.php?page=wc-settings&tab=checkout&section=' . WC_Gateway_khipu_regular_transfer::ID);

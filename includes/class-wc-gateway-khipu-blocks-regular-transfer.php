@@ -37,8 +37,8 @@ class WC_Gateway_khipu_blocks_regular_transfer extends \Automattic\WooCommerce\B
 
     public function get_payment_method_data() {
         return [
-            'title'       => WC_Khipu_Methods::compose_title( $this->get_setting( 'title', 'Khipu' ), WC_Gateway_khipu_regular_transfer::METHOD_ID ),
-            'description' => $this->get_setting( 'description', 'Paga con tu banco' ),
+            'title'       => WC_Gateway_khipu_abstract::blocks_title( WC_Gateway_khipu_regular_transfer::ID ),
+            'description' => WC_Gateway_khipu_abstract::blocks_description( WC_Gateway_khipu_regular_transfer::ID ),
             'icon'        => WC_Gateway_khipu_abstract::blocks_icon( WC_Gateway_khipu_regular_transfer::ID ),
             'supports'    => [ 'products' ],
             // Rango de montos (PEN): el JS oculta la fila fuera de él.

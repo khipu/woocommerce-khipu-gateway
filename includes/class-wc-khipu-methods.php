@@ -10,7 +10,7 @@ if ( ! defined( 'ABSPATH' ) ) { exit; }
 class WC_Khipu_Methods
 {
     private static $labels = array(
-        'REGULAR_TRANSFER'    => 'Transferencia normal',
+        'REGULAR_TRANSFER'    => 'Transferencia manual',
         'SIMPLIFIED_TRANSFER' => 'Transferencia simplificada',
         'LIGOPAY'             => 'LigoPay',
         'NAVE'                => 'Pago por QR',
@@ -18,13 +18,13 @@ class WC_Khipu_Methods
 
     /**
      * Medios que en modo Embebido se pagan dentro de Khipu Web (kws.js): la transferencia
-     * simplificada y el QR (LigoPay en Perú, NAVE en Argentina). La transferencia normal
+     * simplificada y el QR (LigoPay en Perú, NAVE en Argentina). La transferencia manual
      * no está en Khipu Web (confirmado por Khipu): siempre va por redirección.
      */
     const KHIPU_WEB_METHODS = array('SIMPLIFIED_TRANSFER', 'LIGOPAY', 'NAVE');
 
     /**
-     * Medios cuyo cobro se crea SIN `mandatory_payment_method`: la transferencia normal.
+     * Medios cuyo cobro se crea SIN `mandatory_payment_method`: la transferencia manual.
      * Hasta la 4.3.1 ningún cobro lo mandaba, y con REGULAR_TRANSFER obligatorio un cobro
      * de hasta 500 PEN (cuenta de Perú) queda en «No hay medios de pago disponibles». La
      * fila igual redirige a su propia dirección (transfer_url). Para volver a mandarlo en
@@ -48,16 +48,16 @@ class WC_Khipu_Methods
     }
 
     /**
-     * Corte por monto en soles entre LigoPay y la transferencia normal. Khipu deja un solo
+     * Corte por monto en soles entre LigoPay y la transferencia manual. Khipu deja un solo
      * medio según el monto: hasta el corte, LigoPay (el tope de Ligo para sus QR, fijo y no
-     * modificable); sobre el corte, la transferencia normal. Por eso cada fila se ofrece
+     * modificable); sobre el corte, la transferencia manual. Por eso cada fila se ofrece
      * solo de su lado del corte, tenga o no la cuenta el otro medio.
      *
      * Borde confirmado por Khipu: LigoPay hasta 500,00 inclusive (monto <= 500) y
-     * transferencia normal sobre 500,00 (monto > 500).
+     * transferencia manual sobre 500,00 (monto > 500).
      */
     const PEN_SPLIT = 500;
-    const PEN_SPLIT_EXACT_IS_LIGOPAY = true; // true: 500,00 va por LigoPay; false: por transferencia normal
+    const PEN_SPLIT_EXACT_IS_LIGOPAY = true; // true: 500,00 va por LigoPay; false: por transferencia manual
 
     /** Tope de LigoPay en soles (el mismo corte). Se mantiene el nombre por compatibilidad. */
     const LIGOPAY_MAX_PEN = self::PEN_SPLIT;
@@ -75,7 +75,7 @@ class WC_Khipu_Methods
 
     /**
      * Rango de montos en que se ofrece el medio en esa moneda, o null si no tiene límites.
-     * Hoy solo en PEN: LigoPay hasta el corte y la transferencia normal desde el corte (ver
+     * Hoy solo en PEN: LigoPay hasta el corte y la transferencia manual desde el corte (ver
      * PEN_SPLIT). En CLP y ARS ningún medio tiene rango.
      *
      * @param mixed $method_id
@@ -174,6 +174,52 @@ class WC_Khipu_Methods
             return self::$labels[$method_id];
         }
         return ucfirst(strtolower(str_replace('_', ' ', $method_id)));
+    }
+
+    /** País de los íconos según la moneda (CLP→cl, PEN→pe, ARS→ar). Otra moneda usa los de Chile. */
+    const ICON_COUNTRIES = array('CLP' => 'cl', 'PEN' => 'pe', 'ARS' => 'ar');
+    const ICON_DEFAULT_COUNTRY = 'cl';
+
+    /**
+     * Países con ícono propio de la transferencia simplificada. Perú y Argentina usan el ícono
+     * antiguo.
+     */
+    const SIMPLIFIED_ICON_COUNTRIES = array('cl');
+    const LEGACY_SIMPLIFIED_ICON = 'khipu-transferencia-simplificada.png';
+
+    /**
+     * @param mixed $currency
+     * @return string cl, pe o ar
+     */
+    public static function icon_country($currency)
+    {
+        return isset(self::ICON_COUNTRIES[$currency]) ? self::ICON_COUNTRIES[$currency] : self::ICON_DEFAULT_COUNTRY;
+    }
+
+    /**
+     * Archivo de assets/img con el ícono del medio para la moneda de la tienda ('' si no tiene).
+     * Los QR son de un solo país: LigoPay (Perú) y NAVE (Argentina).
+     *
+     * @param mixed $method_id
+     * @param mixed $currency
+     * @return string
+     */
+    public static function icon_file($method_id, $currency)
+    {
+        $country = self::icon_country($currency);
+        switch ($method_id) {
+            case 'SIMPLIFIED_TRANSFER':
+                return in_array($country, self::SIMPLIFIED_ICON_COUNTRIES, true)
+                    ? 'khipu-tef-simplificada-' . $country . '.svg'
+                    : self::LEGACY_SIMPLIFIED_ICON;
+            case 'REGULAR_TRANSFER':
+                return 'khipu-tef-manual-' . $country . '.svg';
+            case 'LIGOPAY':
+                return 'khipu-qr-pe.svg';
+            case 'NAVE':
+                return 'khipu-qr-ar.svg';
+        }
+        return '';
     }
 
     /**
@@ -282,6 +328,17 @@ class WC_Khipu_Methods
     private static $excluded = array('DIRECT_DEBIT');
 
     /**
+     * Si el medio nunca se ofrece (ver $excluded).
+     *
+     * @param mixed $method_id
+     * @return bool
+     */
+    public static function is_excluded($method_id)
+    {
+        return in_array((string) $method_id, self::$excluded, true);
+    }
+
+    /**
      * Ids de los medios de la cuenta, sin repetir, sin los excluidos y en el orden de
      * visualización (ver sort_for_display(): simplificada primero, normal al final), que
      * es el que usan las casillas del panel y la selección guardada. Un medio que el plugin no conoce se incluye igual (aparece
@@ -299,7 +356,7 @@ class WC_Khipu_Methods
                     continue;
                 }
                 $id = (string) $method->id;
-                if ('' === $id || in_array($id, self::$excluded, true) || in_array($id, $ids, true)) {
+                if ('' === $id || self::is_excluded($id) || in_array($id, $ids, true)) {
                     continue;
                 }
                 $ids[] = $id;
@@ -379,7 +436,7 @@ class WC_Khipu_Methods
 
     /**
      * Orden en que se muestran los medios de Khipu: la transferencia simplificada
-     * siempre primero y la transferencia normal siempre al final; el resto (LigoPay,
+     * siempre primero y la transferencia manual siempre al final; el resto (LigoPay,
      * QR, uno nuevo) conserva el orden recibido. Sin duplicados.
      *
      * Va acá (sin WordPress) para poder probarlo solo; quien lo aplica al registro de

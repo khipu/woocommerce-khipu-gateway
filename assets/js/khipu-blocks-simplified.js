@@ -6,9 +6,10 @@
     const settings = settingsApi.getSetting( 'khipusimplifiedtransfer_data', {} );
     const el = wp.element.createElement;
 
-    const Label = () => el( 'span', { style: { display: 'inline-flex', alignItems: 'center', gap: '8px' } },
-        settings.icon ? el( 'img', { src: settings.icon, alt: '', style: { height: '32px', width: 'auto' } } ) : null,
-        settings.title || 'Khipu'
+    // El ícono va a la derecha del nombre; el tamaño y el quiebre de línea los fija la hoja de estilos del plugin.
+    const Label = () => el( 'span', { className: 'khipu-method-label', style: { display: 'inline-flex', alignItems: 'center' } },
+        el( 'span', null, settings.title || 'Khipu' ),
+        settings.icon ? el( 'img', { className: 'khipu-method-icon', src: settings.icon, alt: '', style: { height: '36px', width: 'auto', marginLeft: '8px' } } ) : null
     );
     const Content = () => el( 'div', null, settings.description || '' );
 
